@@ -59,7 +59,7 @@ class _CharacterEditScreenState extends ConsumerState<CharacterEditScreen> {
   Future<void> _load() async {
     final character =
         await ref.read(dbProvider).getCharacter(widget.characterId!);
-    if (character == null) return;
+    if (character == null || !mounted) return;
     _name.text = character.name;
     _avatarPath = character.avatarPath;
     _core = _decode(character.corePersonaJson);
@@ -77,7 +77,7 @@ class _CharacterEditScreenState extends ConsumerState<CharacterEditScreen> {
     _tags = _decodeTags(character.tags);
     _virtualAge.text = character.virtualAge ?? '';
     _realAge.text = character.realAge ?? '';
-    if (mounted) setState(() {});
+    setState(() {});
   }
 
   Future<void> _pickAvatar() async {
@@ -107,9 +107,62 @@ class _CharacterEditScreenState extends ConsumerState<CharacterEditScreen> {
 
   void _removeTag(String tag) => setState(() => _tags.remove(tag));
 
-  int get _regexScriptCount {
+  List<Map<String, dynamic>> get _regexScripts {
     final scripts = _core['regex_scripts'];
-    return scripts is List ? scripts.length : 0;
+    if (scripts is! List) return const [];
+    return [
+      for (final s in scripts)
+        if (s is Map) Map<String, dynamic>.from(s),
+    ];
+  }
+
+  int get _regexScriptCount => _regexScripts.length;
+
+  String _regexScriptKey(Map<String, dynamic> script) {
+    final id = (script['id'] ?? '').toString().trim();
+    if (id.isNotEmpty) return 'id:$id';
+    final name = (script['scriptName'] ?? '').toString().trim();
+    final pattern = (script['findRegex'] ?? '').toString().trim();
+    return 'nf:$name\u0000$pattern';
+  }
+
+  String _regexModeLabel(Map<String, dynamic> script) {
+    final md = script['markdownOnly'] == true;
+    final pr = script['promptOnly'] == true;
+    if (md && !pr) return '显示';
+    if (pr && !md) return '提示词';
+    return '双端';
+  }
+
+  void _toggleRegexScript(int index, bool enabled) {
+    final list = _regexScripts;
+    if (index < 0 || index >= list.length) return;
+    list[index]['disabled'] = !enabled;
+    setState(() => _core['regex_scripts'] = list);
+  }
+
+  void _deleteRegexScript(int index) {
+    final list = _regexScripts;
+    if (index < 0 || index >= list.length) return;
+    list.removeAt(index);
+    setState(() {
+      if (list.isEmpty) {
+        _core.remove('regex_scripts');
+      } else {
+        _core['regex_scripts'] = list;
+      }
+    });
+  }
+
+  Future<void> _clearRegexScripts() async {
+    final ok = await showConfirmDialog(
+      context,
+      title: '清空正则脚本',
+      message: '确定清空当前角色的 $_regexScriptCount 个正则脚本？（保存后生效）',
+      confirmLabel: '清空',
+    );
+    if (!ok || !mounted) return;
+    setState(() => _core.remove('regex_scripts'));
   }
 
   Future<void> _importRegexScript() async {
@@ -148,7 +201,12 @@ class _CharacterEditScreenState extends ConsumerState<CharacterEditScreen> {
         allowedExtensions: ['json'],
       );
       if (files.isEmpty) return;
-      raw = utf8.decode(await files.first.readAsBytes());
+      try {
+        raw = utf8.decode(await files.first.readAsBytes());
+      } catch (e) {
+        if (mounted) await showErrorDialog(context, '读取文件失败：$e');
+        return;
+      }
     }
 
     final scripts = parseRegexScriptImport(raw);
@@ -156,14 +214,32 @@ class _CharacterEditScreenState extends ConsumerState<CharacterEditScreen> {
       if (mounted) await showErrorDialog(context, '不是有效的正则脚本 JSON');
       return;
     }
-    final existing = _core['regex_scripts'];
-    final list = existing is List ? List<dynamic>.from(existing) : <dynamic>[];
-    list.addAll(scripts);
-    setState(() => _core['regex_scripts'] = list);
-    if (mounted) {
-      await showSuccessDialog(
-          context, '已导入 ${scripts.length} 个正则脚本（共 ${list.length} 个）');
+    final list = _regexScripts;
+    final keyToIndex = <String, int>{
+      for (var i = 0; i < list.length; i++) _regexScriptKey(list[i]): i,
+    };
+    var added = 0;
+    var updated = 0;
+    for (final s in scripts) {
+      final key = _regexScriptKey(s);
+      final existingIdx = keyToIndex[key];
+      if (existingIdx != null) {
+        list[existingIdx] = s;
+        updated++;
+      } else {
+        keyToIndex[key] = list.length;
+        list.add(s);
+        added++;
+      }
     }
+    if (!mounted) return;
+    setState(() => _core['regex_scripts'] = list);
+    final summary = <String>[
+      if (added > 0) '新增 $added 个',
+      if (updated > 0) '更新 $updated 个同名脚本',
+    ].join('，');
+    await showSuccessDialog(
+        context, '正则脚本已导入：$summary（共 ${list.length} 个，保存后生效）');
   }
 
   Future<void> _save() async {
@@ -205,8 +281,9 @@ class _CharacterEditScreenState extends ConsumerState<CharacterEditScreen> {
     final now = DateTime.now().millisecondsSinceEpoch;
 
     try {
+      final db = ref.read(dbProvider);
       if (_isCreate) {
-        await CharacterRepository(ref.read(dbProvider)).createCharacter(
+        await CharacterRepository(db).createCharacter(
           name: name,
           core: core,
           tags: _tags,
@@ -215,7 +292,7 @@ class _CharacterEditScreenState extends ConsumerState<CharacterEditScreen> {
           realAge: _realAge.text.trim(),
         );
       } else {
-        await ref.read(dbProvider).updateCharacter(
+        await db.updateCharacter(
               widget.characterId!,
               CharactersCompanion(
                 name: Value(name),
@@ -227,7 +304,7 @@ class _CharacterEditScreenState extends ConsumerState<CharacterEditScreen> {
                 updatedAt: Value(now),
               ),
             );
-        ref.invalidate(characterProvider(widget.characterId!));
+        if (mounted) ref.invalidate(characterProvider(widget.characterId!));
       }
       if (mounted) {
         await showSuccessDialog(context, '已保存');
@@ -449,8 +526,94 @@ class _CharacterEditScreenState extends ConsumerState<CharacterEditScreen> {
                         ),
                       ),
                     ),
+                    if (_regexScriptCount > 0)
+                      TextButton(
+                        onPressed: _clearRegexScripts,
+                        child: const Text('清空'),
+                      ),
                   ],
                 ),
+                if (_regexScriptCount > 0) ...[
+                  const SizedBox(height: 8),
+                  for (var i = 0; i < _regexScripts.length; i++)
+                    Builder(builder: (context) {
+                      final script = _regexScripts[i];
+                      final title = (script['scriptName'] ?? '').toString().trim();
+                      final pattern = (script['findRegex'] ?? '').toString().trim();
+                      final enabled = script['disabled'] != true;
+                      final mode = _regexModeLabel(script);
+                      final cs = Theme.of(context).colorScheme;
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 6),
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: const EdgeInsets.only(
+                            left: 12,
+                            right: 4,
+                          ),
+                          title: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  title.isEmpty ? pattern : title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: enabled
+                                      ? null
+                                      : TextStyle(
+                                          color: cs.onSurfaceVariant,
+                                          decoration:
+                                              TextDecoration.lineThrough,
+                                        ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: cs.secondaryContainer,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  mode,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: cs.onSecondaryContainer,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          subtitle: Text(
+                            pattern,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Switch(
+                                value: enabled,
+                                onChanged: (v) => _toggleRegexScript(i, v),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.delete_outline, size: 20),
+                                tooltip: '删除脚本',
+                                onPressed: () => _deleteRegexScript(i),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    }),
+                ],
                 const SizedBox(height: 24),
                 FilledButton(onPressed: _save, child: const Text('保存')),
               ],

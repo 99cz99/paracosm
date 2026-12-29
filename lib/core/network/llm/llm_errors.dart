@@ -1,11 +1,13 @@
+import 'dart:convert';
+
 import 'package:dio/dio.dart';
 
 import '../../utils/app_exception.dart';
 
 /// Maps a dio failure into a user-friendly [LlmException].
-LlmException mapDioException(DioException e) {
+LlmException mapDioException(DioException e, {dynamic decodedBody}) {
   final status = e.response?.statusCode;
-  final data = e.response?.data;
+  final data = decodedBody ?? e.response?.data;
 
   if (e.type == DioExceptionType.cancel) {
     return LlmException('已取消', code: 'cancelled');
@@ -31,15 +33,50 @@ LlmException mapDioException(DioException e) {
   return LlmException(e.message ?? '请求失败', code: null);
 }
 
+/// Async variant of [mapDioException] that also reads error bodies from
+/// `ResponseType.stream` responses (`ResponseBody`) so users see the API's
+/// actual error message (e.g. insufficient balance, invalid model, context
+/// limit) instead of a generic "HTTP 400".
+Future<LlmException> mapDioExceptionAsync(DioException e) async {
+  dynamic body = e.response?.data;
+  if (body is ResponseBody) {
+    try {
+      final bytes = <int>[];
+      await for (final chunk
+          in body.stream.timeout(const Duration(seconds: 3))) {
+        bytes.addAll(chunk);
+        if (bytes.length >= 4096) break;
+      }
+      final text = utf8.decode(bytes, allowMalformed: true).trim();
+      if (text.isNotEmpty) {
+        try {
+          body = jsonDecode(text);
+        } catch (_) {
+          body = text;
+        }
+      }
+    } catch (_) {
+      // Fall back to status-based error message.
+    }
+  }
+  return mapDioException(e, decodedBody: body);
+}
+
 String? _extractMessage(dynamic data) {
   if (data is Map) {
     final error = data['error'];
     if (error is Map && error['message'] is String) {
       return error['message'] as String;
     }
+    if (error is String && error.trim().isNotEmpty) {
+      return error.trim();
+    }
     if (data['message'] is String) {
       return data['message'] as String;
     }
+  } else if (data is String && data.trim().isNotEmpty) {
+    final trimmed = data.trim();
+    return trimmed.length > 240 ? '${trimmed.substring(0, 240)}…' : trimmed;
   }
   return null;
 }

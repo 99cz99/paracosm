@@ -66,7 +66,7 @@ Future<AppDatabase> _dbWithGroup({required int messageCount}) async {
       groupId: 'g1',
       role: isUser ? 'user' : 'assistant',
       content: isUser ? '用户说 $i' : 'nene 说 $i',
-      orderIndex: i,
+      orderIndex: i * 2,
       timestamp: i,
     ));
   }
@@ -100,7 +100,37 @@ void main() {
       final mem = await db.getGroupMemory('g1');
       expect(mem, isNotNull);
       expect(mem!.summaryText, '这是一段摘要');
-      expect(mem.summaryIndex, 24 - MemoryService.keepRecent);
+      expect(mem.summaryIndex, (24 - MemoryService.keepRecent) * 2);
+      await db.close();
+    });
+
+    test('discards refusal summary and leaves summaryIndex unchanged', () async {
+      final db = await _dbWithGroup(messageCount: 24);
+      final provider = _FixedProvider('抱歉，我无法处理这段对话');
+
+      await GroupMemoryService(db).updateAfterTurn('g1', provider);
+
+      final mem = await db.getGroupMemory('g1');
+      expect(mem?.summaryText ?? '', isEmpty);
+      expect(mem?.summaryIndex ?? 0, 0);
+      await db.close();
+    });
+
+    test('partial state update preserves untouched keys', () async {
+      final db = await _dbWithGroup(messageCount: 2);
+      await GroupMemoryService(db).updateAfterTurn(
+        'g1',
+        _FixedProvider(jsonEncode({'scene': '森林', 'facts': ['遇到狼']})),
+      );
+      await GroupMemoryService(db).updateAfterTurn(
+        'g1',
+        _FixedProvider(jsonEncode({'scene': '山洞'})),
+      );
+
+      final mem = await db.getGroupMemory('g1');
+      final state = jsonDecode(mem!.stateJson) as Map<String, dynamic>;
+      expect(state['scene'], '山洞');
+      expect(state['facts'], ['遇到狼']);
       await db.close();
     });
   });

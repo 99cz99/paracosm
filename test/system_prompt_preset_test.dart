@@ -92,6 +92,59 @@ void main() {
     );
   });
 
+  test('parseSystemPromptImport skips disabled and marker prompts', () {
+    final list = parseSystemPromptImport(
+      jsonEncode({
+        'prompts': [
+          {'identifier': 'main', 'name': 'main', 'content': 'Main'},
+          {
+            'identifier': 'off',
+            'name': 'off',
+            'content': 'ShouldSkip',
+            'enabled': false,
+          },
+          {
+            'identifier': 'chatHistory',
+            'name': 'chatHistory',
+            'content': 'MarkerText',
+            'marker': true,
+          },
+          {'identifier': 'tail', 'name': 'tail', 'content': 'Tail'},
+        ],
+      }),
+      fallbackName: '过滤测试',
+    );
+    expect(list, hasLength(1));
+    expect(list.first.content.value, 'Main\n\nTail');
+  });
+
+  test('parseSystemPromptImport honors prompt_order and its enabled flags', () {
+    final list = parseSystemPromptImport(
+      jsonEncode({
+        'prompts': [
+          {'identifier': 'a', 'content': 'First'},
+          {'identifier': 'b', 'content': 'Second', 'enabled': true},
+          {'identifier': 'c', 'content': 'Third'},
+          {'identifier': 'm', 'content': 'Marker', 'marker': true},
+        ],
+        'prompt_order': [
+          {
+            'character_id': 100001,
+            'order': [
+              {'identifier': 'c', 'enabled': true},
+              {'identifier': 'm', 'enabled': true},
+              {'identifier': 'b', 'enabled': false},
+              {'identifier': 'a', 'enabled': true},
+            ],
+          },
+        ],
+      }),
+      fallbackName: '顺序测试',
+    );
+    expect(list, hasLength(1));
+    expect(list.first.content.value, 'Third\n\nFirst');
+  });
+
   test('export then parse round-trips', () {
     final preset = SystemPromptPreset(
       id: 'p1',

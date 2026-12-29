@@ -49,9 +49,22 @@ class MemoryService {
   }
 
   /// Runs after an assistant turn. Best-effort — never throws to the caller.
-  Future<void> updateAfterTurn(String sessionId, LlmProvider provider) async {
+  Future<void> updateAfterTurn(
+    String sessionId,
+    LlmProvider provider, {
+    bool Function()? isLatest,
+  }) async {
+    final revision = _db.dataRevision;
+    Future<bool> canWrite() async {
+      final live = await _db.getSession(sessionId);
+      return live != null &&
+          live.memoryEnabled &&
+          _db.dataRevision == revision &&
+          (isLatest?.call() ?? true);
+    }
+
     final session = await _db.getSession(sessionId);
-    if (session == null) return;
+    if (session == null || !session.memoryEnabled) return;
     final character = await _db.getCharacter(session.characterId);
     if (character == null) return;
 
@@ -64,11 +77,15 @@ class MemoryService {
 
     final worldId = session.worldId ?? '';
     final ageContext = _ageContext(character);
-    await _maybeSummarize(
-        character.id, worldId, sessionId, provider, messages, ageContext);
-    await _extractMemory(character, worldId, provider, messages, ageContext);
-
-    await provider.cancel();
+    try {
+      await _maybeSummarize(
+        character.id, worldId, sessionId, provider, messages, ageContext, canWrite,
+      );
+      if (!await canWrite()) return;
+      await _extractMemory(character, worldId, provider, messages, ageContext, canWrite);
+    } finally {
+      await provider.cancel();
+    }
   }
 
   /// Returns worldbook entries whose keys match the recent context (pure).
@@ -131,13 +148,14 @@ class MemoryService {
     LlmProvider provider,
     List<Message> messages,
     String ageContext,
+    Future<bool> Function() canWrite,
   ) async {
     final state = await _db.getSessionState(sessionId);
     final summaryIndex = state?.summaryIndex ?? 0;
     final unsummarized = messages.where((m) => m.orderIndex >= summaryIndex).length;
     if (unsummarized <= summaryWindow) return;
 
-    final cutoff = messages.length - keepRecent;
+    final cutoff = messages[messages.length - keepRecent].orderIndex;
     if (cutoff <= summaryIndex) return;
     final toSummarize = messages
         .where((m) => m.orderIndex >= summaryIndex && m.orderIndex < cutoff)
@@ -148,7 +166,7 @@ class MemoryService {
     var existing = memory?.summaryText ?? '';
     // A previously-stored safety-filter refusal isn't a real summary — start
     // fresh instead of merging new content into the refusal text.
-    if (_looksLikeRefusal(existing)) existing = '';
+    if (looksLikeRefusal(existing)) existing = '';
     final transcript =
         toSummarize.map((m) => '${m.role}: ${m.content}').join('\n');
     var summary = await _summarize(provider, existing, transcript, ageContext);
@@ -160,19 +178,24 @@ class MemoryService {
     }
     if (summary.isEmpty) return;
 
-    // Summary is world-scoped (survives session deletion); summaryIndex stays
-    // session-scoped (marks how far this session has been summarized).
-    await _db.upsertCharacterMemory(CharacterMemoriesCompanion.insert(
-      characterId: characterId,
-      worldId: Value(worldId),
-      summaryText: Value(summary),
-      updatedAt: DateTime.now().millisecondsSinceEpoch,
-    ));
-    await _db.upsertSessionState(SessionStatesCompanion.insert(
-      sessionId: sessionId,
-      summaryIndex: Value(cutoff),
-      updatedAt: DateTime.now().millisecondsSinceEpoch,
-    ));
+    await _db.transaction(() async {
+      final current = await _db.getSessionState(sessionId);
+      if ((current?.summaryIndex ?? 0) != summaryIndex || !await canWrite()) {
+        return;
+      }
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await _db.upsertCharacterMemory(CharacterMemoriesCompanion.insert(
+        characterId: characterId,
+        worldId: Value(worldId),
+        summaryText: Value(summary),
+        updatedAt: now,
+      ));
+      await _db.upsertSessionState(SessionStatesCompanion.insert(
+        sessionId: sessionId,
+        summaryIndex: Value(cutoff),
+        updatedAt: now,
+      ));
+    });
   }
 
   Future<String> _summarize(
@@ -197,22 +220,31 @@ class MemoryService {
     final summary = text.trim();
     // A safety-filter refusal isn't a summary — treat it as empty so the
     // caller keeps the previous summary instead of storing the refusal text.
-    if (_looksLikeRefusal(summary)) return '';
+    if (looksLikeRefusal(summary)) return '';
     return summary;
   }
 
   /// Heuristic for a model safety-filter refusal (e.g. "抱歉，我无法处理…").
-  bool _looksLikeRefusal(String text) {
-    if (text.isEmpty) return false;
+  /// Avoids matching ordinary in-character dialogue like "她说我不能离开".
+  static bool looksLikeRefusal(String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return false;
     const markers = [
       '无法处理',
       '涉及未成年',
       '不能提供',
       '不能生成',
       '抱歉，我无法',
-      '我不能',
+      '抱歉,我无法',
+      '无法协助',
+      '作为AI',
+      '作为一个人工智能',
+      '违反安全',
     ];
-    return markers.any(text.contains);
+    if (markers.any(trimmed.contains)) return true;
+    return trimmed.startsWith('我不能') ||
+        trimmed.startsWith('抱歉，我不能') ||
+        trimmed.startsWith('对不起，我不能');
   }
 
   /// Extracts structured state + relation (or skill growth) in ONE LLM call,
@@ -224,6 +256,7 @@ class MemoryService {
     LlmProvider provider,
     List<Message> messages,
     String ageContext,
+    Future<bool> Function() canWrite,
   ) async {
     final transcript = _recentTranscript(messages);
     if (transcript.isEmpty) return;
@@ -274,12 +307,30 @@ class MemoryService {
       return;
     }
 
+    await _db.transaction(() async {
+      if (!await canWrite()) return;
+      await _persistExtraction(character.id, worldId, parsed, currentAffinity, skill);
+    });
+  }
+
+  Future<void> _persistExtraction(
+    String characterId,
+    String worldId,
+    Map<String, dynamic> parsed,
+    Map<String, dynamic>? currentAffinity,
+    bool skill,
+  ) async {
     final state = parsed['state'];
     if (state is Map && state.isNotEmpty) {
+      final existingMem = await _db.getCharacterMemory(characterId, worldId);
+      final mergedState = <String, dynamic>{
+        ..._decodeJsonMap(existingMem?.stateJson),
+        for (final e in state.entries) e.key.toString(): e.value,
+      };
       await _db.upsertCharacterMemory(CharacterMemoriesCompanion.insert(
-        characterId: character.id,
+        characterId: characterId,
         worldId: Value(worldId),
-        stateJson: Value(jsonEncode(state)),
+        stateJson: Value(jsonEncode(mergedState)),
         updatedAt: DateTime.now().millisecondsSinceEpoch,
       ));
     }
@@ -288,7 +339,7 @@ class MemoryService {
       final affinity = parsed['affinity'];
       if (affinity is Map && affinity.isNotEmpty && currentAffinity != null) {
         await _writeBackAffinity(
-          character.id,
+          characterId,
           worldId,
           sanitizeAffinity(currentAffinity, Map<String, dynamic>.from(affinity)),
         );
@@ -296,13 +347,28 @@ class MemoryService {
     } else {
       final relation = parsed['relation'];
       if (relation is Map && relation.isNotEmpty) {
+        final existingRel = await _db.getCharacterRelation(characterId, worldId);
+        final mergedRel = <String, dynamic>{
+          ..._decodeJsonMap(existingRel?.relationJson),
+          for (final e in relation.entries) e.key.toString(): e.value,
+        };
         await _db.upsertCharacterRelation(CharacterRelationsCompanion.insert(
-          characterId: character.id,
+          characterId: characterId,
           worldId: Value(worldId),
-          relationJson: Value(jsonEncode(relation)),
+          relationJson: Value(jsonEncode(mergedRel)),
           updatedAt: DateTime.now().millisecondsSinceEpoch,
         ));
       }
+    }
+  }
+
+  Map<String, dynamic> _decodeJsonMap(String? raw) {
+    if (raw == null || raw.isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(raw);
+      return decoded is Map ? Map<String, dynamic>.from(decoded) : const {};
+    } catch (_) {
+      return const {};
     }
   }
 

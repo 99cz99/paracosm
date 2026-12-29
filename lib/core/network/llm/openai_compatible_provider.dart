@@ -21,7 +21,11 @@ class OpenAiCompatibleProvider implements LlmProvider {
     this.extraParams = const {},
     this.embeddingModel,
     Dio? dio,
-  }) : _dio = dio ?? Dio();
+  }) : _dio = dio ??
+            Dio(BaseOptions(
+              connectTimeout: const Duration(seconds: 30),
+              receiveTimeout: const Duration(seconds: 120),
+            ));
 
   @override
   final String id;
@@ -86,15 +90,22 @@ class OpenAiCompatibleProvider implements LlmProvider {
         cancelToken: _cancelToken,
       );
     } on DioException catch (e) {
-      throw mapDioException(e);
+      throw await mapDioExceptionAsync(e);
     }
 
     final lineStream = utf8.decoder
         .bind(response.data!.stream)
         .transform(const LineSplitter());
 
+    var inReasoning = false;
     await for (final event in lineStream.transform(SseParser())) {
-      if (event.data == '[DONE]') return;
+      if (event.data == '[DONE]') {
+        if (inReasoning) {
+          inReasoning = false;
+          yield ChatChunk(textDelta: '</think>');
+        }
+        return;
+      }
 
       final Object? decoded;
       try {
@@ -112,28 +123,63 @@ class OpenAiCompatibleProvider implements LlmProvider {
         throw LlmException(msg);
       }
 
-      final choices = decoded['choices'];
-      if (choices is! List || choices.isEmpty) continue;
-      final choice = choices.first;
-      if (choice is! Map<String, dynamic>) continue;
-
-      String? text;
-      final delta = choice['delta'];
-      if (delta is Map<String, dynamic>) {
-        final c = delta['content'];
-        if (c is String && c.isNotEmpty) text = c;
-      }
-
-      final finishReason = choice['finish_reason']?.toString();
+      // Per OpenAI stream_options.include_usage spec, the final usage chunk
+      // often arrives with `choices: []`. Parse usage before inspecting choices
+      // so token counts are never silently dropped.
       final usage = decoded['usage'];
       int? promptTokens;
       int? completionTokens;
       if (usage is Map<String, dynamic>) {
-        promptTokens = usage['prompt_tokens'] as int?;
-        completionTokens = usage['completion_tokens'] as int?;
+        promptTokens = (usage['prompt_tokens'] as num?)?.toInt();
+        completionTokens = (usage['completion_tokens'] as num?)?.toInt();
       }
 
-      if (text == null && finishReason == null && promptTokens == null) {
+      final choices = decoded['choices'];
+      if (choices is! List || choices.isEmpty) {
+        if (promptTokens != null || completionTokens != null) {
+          yield ChatChunk(
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            metadata: decoded,
+          );
+        }
+        continue;
+      }
+      final choice = choices.first;
+      if (choice is! Map<String, dynamic>) continue;
+
+      final buffer = StringBuffer();
+      final delta = choice['delta'];
+      if (delta is Map<String, dynamic>) {
+        final reasoning = (delta['reasoning_content'] ?? delta['reasoning']);
+        if (reasoning is String && reasoning.isNotEmpty) {
+          if (!inReasoning) {
+            buffer.write('<think>');
+            inReasoning = true;
+          }
+          buffer.write(reasoning);
+        }
+        final c = delta['content'];
+        if (c is String && c.isNotEmpty) {
+          if (inReasoning) {
+            buffer.write('</think>\n');
+            inReasoning = false;
+          }
+          buffer.write(c);
+        }
+      }
+
+      final finishReason = choice['finish_reason']?.toString();
+      if (finishReason != null && inReasoning) {
+        buffer.write('</think>');
+        inReasoning = false;
+      }
+      final text = buffer.isEmpty ? null : buffer.toString();
+
+      if (text == null &&
+          finishReason == null &&
+          promptTokens == null &&
+          completionTokens == null) {
         continue;
       }
 
@@ -144,6 +190,9 @@ class OpenAiCompatibleProvider implements LlmProvider {
         completionTokens: completionTokens,
         metadata: decoded,
       );
+    }
+    if (inReasoning) {
+      yield ChatChunk(textDelta: '</think>');
     }
   }
 

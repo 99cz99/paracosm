@@ -28,11 +28,19 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
   Story? _story;
   StoryNode? _currentNode;
   bool _generating = false;
+  LlmProvider? _activeProvider;
 
   @override
   void initState() {
     super.initState();
     _init();
+  }
+
+  @override
+  void dispose() {
+    _activeProvider?.cancel();
+    _activeProvider = null;
+    super.dispose();
   }
 
   Future<void> _init() async {
@@ -67,38 +75,43 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
   /// opening node. Prevents creating duplicate roots after the current node is
   /// deleted.
   Future<void> _ensureRoot() async {
+    if (_generating) return;
     final db = ref.read(dbProvider);
-    final nodes = await db.getStoryNodes(widget.storyId);
-    final roots = nodes.where((n) => n.parentId == null).toList();
-    final root = roots.isEmpty ? null : roots.first;
-    if (root != null) {
-      await StoryRepository(db).setCurrentNode(widget.storyId, root.id);
-      await _refresh();
-      return;
-    }
-
-    final provider = await _resolveProvider();
-    if (!mounted) return;
-    if (provider == null) {
-      await showErrorDialog(context, '请先在「我」中配置 API Provider');
-      return;
-    }
     setState(() => _generating = true);
     try {
-      final result = await StoryService(ref.read(dbProvider))
+      final nodes = await db.getStoryNodes(widget.storyId);
+      if (!mounted) return;
+      final roots = nodes.where((n) => n.parentId == null).toList();
+      final root = roots.isEmpty ? null : roots.first;
+      if (root != null) {
+        await StoryRepository(db).setCurrentNode(widget.storyId, root.id);
+        if (mounted) await _refresh();
+        return;
+      }
+
+      final provider = await _resolveProvider();
+      if (!mounted) return;
+      if (provider == null) {
+        await showErrorDialog(context, '请先在「我」中配置 API Provider');
+        return;
+      }
+      _activeProvider = provider;
+      final result = await StoryService(db)
           .generateNode(storyId: widget.storyId, provider: provider);
-      await StoryRepository(ref.read(dbProvider)).addNode(
+      if (!mounted) return;
+      await StoryRepository(db).addNode(
         storyId: widget.storyId,
         narrative: result.narrative,
         choices: result.choices,
         depth: 0,
       );
-      await _refresh();
+      if (mounted) await _refresh();
     } catch (e) {
       if (mounted) {
         await showErrorDialog(context, e is AppException ? e.message : '生成失败：$e');
       }
     } finally {
+      _activeProvider = null;
       if (mounted) setState(() => _generating = false);
     }
   }
@@ -106,30 +119,33 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
   Future<void> _choose(int index) async {
     if (_generating || _currentNode == null) return;
     final parent = _currentNode!;
-
-    // Reuse an already-generated child for this choice instead of stacking a
-    // duplicate branch.
-    final existing = await ref
-        .read(dbProvider)
-        .getChildByChosenIndex(widget.storyId, parent.id, index);
-    if (existing != null) {
-      await StoryRepository(ref.read(dbProvider))
-          .setCurrentNode(widget.storyId, existing.id);
-      await _refresh();
-      return;
-    }
-
-    final provider = await _resolveProvider();
-    if (!mounted) return;
-    if (provider == null) {
-      await showErrorDialog(context, '请先在「我」中配置 API Provider');
-      return;
-    }
+    final db = ref.read(dbProvider);
+    final repo = StoryRepository(db);
     setState(() => _generating = true);
+
     try {
-      final result = await StoryService(ref.read(dbProvider))
-          .generateNode(storyId: widget.storyId, provider: provider);
-      await StoryRepository(ref.read(dbProvider)).addNode(
+      final existing = await db.getChildByChosenIndex(widget.storyId, parent.id, index);
+      if (!mounted) return;
+      if (existing != null) {
+        await repo.setCurrentNode(widget.storyId, existing.id);
+        if (mounted) await _refresh();
+        return;
+      }
+      final provider = await _resolveProvider();
+      if (!mounted) return;
+      if (provider == null) {
+        await showErrorDialog(context, '请先在「我」中配置 API Provider');
+        return;
+      }
+      _activeProvider = provider;
+      final result = await StoryService(db).generateNode(
+        storyId: widget.storyId,
+        provider: provider,
+        parentNodeId: parent.id,
+        chosenIndex: index,
+      );
+      if (!mounted) return;
+      await repo.addNode(
         storyId: widget.storyId,
         parentId: parent.id,
         narrative: result.narrative,
@@ -137,17 +153,19 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
         chosenIndex: index,
         depth: parent.depth + 1,
       );
-      await _refresh();
+      if (mounted) await _refresh();
     } catch (e) {
       if (mounted) {
         await showErrorDialog(context, e is AppException ? e.message : '生成失败：$e');
       }
     } finally {
+      _activeProvider = null;
       if (mounted) setState(() => _generating = false);
     }
   }
 
   Future<void> _backtrack() async {
+    if (_generating) return;
     final current = _currentNode;
     if (current == null || current.parentId == null) {
       await showErrorDialog(context, '已经是开头了');
@@ -155,58 +173,64 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
     }
     await StoryRepository(ref.read(dbProvider))
         .setCurrentNode(widget.storyId, current.parentId);
-    await _refresh();
+    if (mounted) await _refresh();
   }
 
   /// Regenerates the current node's narrative/choices in place.
   Future<void> _regenerate() async {
     final current = _currentNode;
     if (_generating || current == null) return;
-    final children =
-        await ref.read(dbProvider).getChildren(widget.storyId, current.id);
-    if (!mounted) return;
-    if (children.isNotEmpty) {
-      final ok = await showConfirmDialog(
-        context,
-        title: '重来',
-        message: '重来会重新生成当前段落，并删除它的 ${children.length} 个后续分支，确定？',
-        confirmLabel: '重来',
-      );
-      if (!ok) return;
-    }
-    final provider = await _resolveProvider();
-    if (!mounted) return;
-    if (provider == null) {
-      await showErrorDialog(context, '请先在「我」中配置 API Provider');
-      return;
-    }
+    final db = ref.read(dbProvider);
     setState(() => _generating = true);
     try {
-      final result = await StoryService(ref.read(dbProvider)).generateNode(
+      final children = await db.getChildren(widget.storyId, current.id);
+      if (!mounted) return;
+      if (children.isNotEmpty) {
+        final ok = await showConfirmDialog(
+          context,
+          title: '重来',
+          message: '重来会重新生成当前段落，并删除它的 ${children.length} 个后续分支，确定？',
+          confirmLabel: '重来',
+        );
+        if (!ok || !mounted) return;
+      }
+      final provider = await _resolveProvider();
+      if (!mounted) return;
+      if (provider == null) {
+        await showErrorDialog(context, '请先在「我」中配置 API Provider');
+        return;
+      }
+      _activeProvider = provider;
+      final result = await StoryService(db).generateNode(
         storyId: widget.storyId,
         provider: provider,
         parentNodeId: current.parentId,
+        chosenIndex: current.chosenIndex,
+        startAtRoot: current.parentId == null,
       );
-      await StoryRepository(ref.read(dbProvider)).regenerateNode(
+      if (!mounted) return;
+      await StoryRepository(db).regenerateNode(
         widget.storyId,
         current.id,
         result.narrative,
         result.choices,
       );
-      await _refresh();
+      if (mounted) await _refresh();
     } catch (e) {
       if (mounted) {
         await showErrorDialog(context, e is AppException ? e.message : '生成失败：$e');
       }
     } finally {
+      _activeProvider = null;
       if (mounted) setState(() => _generating = false);
     }
   }
 
   Future<void> _jumpTo(String nodeId) async {
+    if (_generating) return;
     await StoryRepository(ref.read(dbProvider))
         .setCurrentNode(widget.storyId, nodeId);
-    await _refresh();
+    if (mounted) await _refresh();
   }
 
   Future<void> _restart() async {
@@ -219,75 +243,86 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
   }
 
   Future<void> _editNode(StoryNode node) async {
-    final children =
-        await ref.read(dbProvider).getChildren(widget.storyId, node.id);
+    final db = ref.read(dbProvider);
+    final children = await db.getChildren(widget.storyId, node.id);
     if (!mounted) return;
     final narrativeController = TextEditingController(text: node.narrative);
     final choicesController =
         TextEditingController(text: _choices(node).join('\n'));
-    final ok = await showDialog<bool>(
-      context: context,
-      useRootNavigator: false,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('编辑节点'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (children.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Text(
-                    '此节点已有 ${children.length} 个后续分支，保存后将删除它们。',
-                    style: const TextStyle(color: Colors.orange),
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        useRootNavigator: false,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('编辑节点'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (children.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      '此节点已有 ${children.length} 个后续分支，保存后将删除它们。',
+                      style: const TextStyle(color: Colors.orange),
+                    ),
+                  ),
+                TextField(
+                  controller: narrativeController,
+                  maxLines: 6,
+                  decoration: const InputDecoration(labelText: '叙述'),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: choicesController,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    labelText: '选项（每行一个，留空 = 结局）',
                   ),
                 ),
-              TextField(
-                controller: narrativeController,
-                maxLines: 6,
-                decoration: const InputDecoration(labelText: '叙述'),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: choicesController,
-                maxLines: 3,
-                decoration: const InputDecoration(
-                  labelText: '选项（每行一个，留空 = 结局）',
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('保存'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    final choices = choicesController.text
-        .split('\n')
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    // Use regenerateNode so any stale child branches are dropped together with
-    // the edit (keeps chosenIndex consistent).
-    await StoryRepository(ref.read(dbProvider)).regenerateNode(
-      widget.storyId,
-      node.id,
-      narrativeController.text.trim(),
-      choices,
-    );
-    await _refresh();
+      );
+      if (ok != true) return;
+      final nextNarrative = narrativeController.text.trim();
+      if (nextNarrative.isEmpty) {
+        if (mounted) await showErrorDialog(context, '叙述内容不能为空');
+        return;
+      }
+      final choices = choicesController.text
+          .split('\n')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      // Use regenerateNode so any stale child branches are dropped together with
+      // the edit (keeps chosenIndex consistent).
+      await StoryRepository(db).regenerateNode(
+        widget.storyId,
+        node.id,
+        nextNarrative,
+        choices,
+      );
+      if (mounted) await _refresh();
+    } finally {
+      narrativeController.dispose();
+      choicesController.dispose();
+    }
   }
 
   Future<void> _deleteNode(StoryNode node) async {
+    final db = ref.read(dbProvider);
     final ok = await showConfirmDialog(
       context,
       title: '删除分支',
@@ -295,41 +330,46 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
       confirmLabel: '删除',
     );
     if (!ok) return;
-    await StoryRepository(ref.read(dbProvider))
-        .deleteSubtree(widget.storyId, node.id);
-    await _refresh();
+    await StoryRepository(db).deleteSubtree(widget.storyId, node.id);
+    if (mounted) await _refresh();
   }
 
   Future<void> _save() async {
+    final db = ref.read(dbProvider);
     final controller = TextEditingController();
-    final label = await showDialog<String>(
-      context: context,
-      useRootNavigator: false,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('存档'),
-        content: TextField(
-          controller: controller,
-          decoration: const InputDecoration(labelText: '存档名称'),
+    try {
+      final label = await showDialog<String>(
+        context: context,
+        useRootNavigator: false,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('存档'),
+          content: TextField(
+            controller: controller,
+            decoration: const InputDecoration(labelText: '存档名称'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(controller.text.trim()),
+              child: const Text('保存'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(dialogContext).pop(controller.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    if (label == null || label.isEmpty) return;
-    await StoryRepository(ref.read(dbProvider)).save(
-      storyId: widget.storyId,
-      label: label,
-      currentNodeId: _currentNode?.id,
-    );
-    if (mounted) await showSuccessDialog(context, '已存档');
+      );
+      if (label == null || label.isEmpty) return;
+      await StoryRepository(db).save(
+        storyId: widget.storyId,
+        label: label,
+        currentNodeId: _currentNode?.id,
+      );
+      if (mounted) await showSuccessDialog(context, '已存档');
+    } finally {
+      controller.dispose();
+    }
   }
 
   Future<void> _quicksave() async {
@@ -435,32 +475,38 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
   }
 
   Future<void> _renameSave(StorySave save) async {
+    final db = ref.read(dbProvider);
     final controller = TextEditingController(text: save.label);
-    final label = await showDialog<String>(
-      context: context,
-      useRootNavigator: false,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('重命名存档'),
-        content: TextField(controller: controller, autofocus: true),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () =>
-                Navigator.of(dialogContext).pop(controller.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    if (label == null || label.isEmpty) return;
-    await StoryRepository(ref.read(dbProvider)).renameSave(save.id, label);
-    if (mounted) await showSuccessDialog(context, '已重命名');
+    try {
+      final label = await showDialog<String>(
+        context: context,
+        useRootNavigator: false,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('重命名存档'),
+          content: TextField(controller: controller, autofocus: true),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(controller.text.trim()),
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      );
+      if (label == null || label.isEmpty) return;
+      await StoryRepository(db).renameSave(save.id, label);
+      if (mounted) await showSuccessDialog(context, '已重命名');
+    } finally {
+      controller.dispose();
+    }
   }
 
   Future<void> _deleteSave(StorySave save) async {
+    final db = ref.read(dbProvider);
     final ok = await showConfirmDialog(
       context,
       title: '删除存档',
@@ -468,14 +514,15 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
       confirmLabel: '删除',
     );
     if (!ok) return;
-    await StoryRepository(ref.read(dbProvider)).deleteSave(save.id);
+    await StoryRepository(db).deleteSave(save.id);
     if (mounted) await showSuccessDialog(context, '已删除');
   }
 
   Future<void> _showBranchTree() async {
     final nodes = await ref.read(dbProvider).getStoryNodes(widget.storyId);
-    if (!mounted) return;
+    if (!mounted || _generating) return;
     if (nodes.isEmpty) return;
+    final nodesById = {for (final n in nodes) n.id: n};
     final flattened = _flattenTree(nodes);
     await showDialog<void>(
       context: context,
@@ -487,6 +534,7 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
           height: 480,
           child: _StoryTreeView(
             flattened: flattened,
+            nodesById: nodesById,
             currentNodeId: _currentNode?.id,
             onJump: (node) {
               Navigator.of(dialogContext).pop();
@@ -606,7 +654,7 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
                           )
                         : SingleChildScrollView(
                             padding: const EdgeInsets.all(24),
-                            child: Text(
+                            child: SelectableText(
                               choices.isEmpty
                                   ? '${node.narrative}\n\n—— 已结局 ——'
                                   : node.narrative,
@@ -665,22 +713,22 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
             spacing: 4,
             children: [
               TextButton.icon(
-                onPressed: _backtrack,
+                onPressed: _generating ? null : _backtrack,
                 icon: const Icon(Icons.undo),
                 label: const Text('回退'),
               ),
               TextButton.icon(
-                onPressed: _regenerate,
+                onPressed: _generating ? null : _regenerate,
                 icon: const Icon(Icons.refresh),
                 label: const Text('重来'),
               ),
               TextButton.icon(
-                onPressed: _save,
+                onPressed: _generating ? null : _save,
                 icon: const Icon(Icons.save_outlined),
                 label: const Text('存档'),
               ),
               TextButton.icon(
-                onPressed: _load,
+                onPressed: _generating ? null : _load,
                 icon: const Icon(Icons.folder_open),
                 label: const Text('读档'),
               ),
@@ -695,6 +743,7 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
 class _StoryTreeView extends StatelessWidget {
   const _StoryTreeView({
     required this.flattened,
+    required this.nodesById,
     required this.currentNodeId,
     required this.onJump,
     required this.onEdit,
@@ -702,6 +751,7 @@ class _StoryTreeView extends StatelessWidget {
   });
 
   final List<(StoryNode, int)> flattened;
+  final Map<String, StoryNode> nodesById;
   final String? currentNodeId;
   final ValueChanged<StoryNode> onJump;
   final ValueChanged<StoryNode> onEdit;
@@ -711,9 +761,11 @@ class _StoryTreeView extends StatelessWidget {
     final text = node.narrative.length > 20
         ? '${node.narrative.substring(0, 20)}…'
         : node.narrative;
-    final choices = _decodeChoices(node.choicesJson);
-    if (node.chosenIndex != null && node.chosenIndex! < choices.length) {
-      return '$text（选：${choices[node.chosenIndex!]}）';
+    final parent = node.parentId == null ? null : nodesById[node.parentId];
+    final choices = parent == null ? const <String>[] : _decodeChoices(parent.choicesJson);
+    final idx = node.chosenIndex;
+    if (idx != null && idx >= 0 && idx < choices.length) {
+      return '$text（选：${choices[idx]}）';
     }
     return text;
   }
@@ -729,6 +781,7 @@ class _StoryTreeView extends StatelessWidget {
   Future<void> _showMenu(BuildContext context, StoryNode node) async {
     final action = await showModalBottomSheet<String>(
       context: context,
+      useRootNavigator: false,
       builder: (sheetContext) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,

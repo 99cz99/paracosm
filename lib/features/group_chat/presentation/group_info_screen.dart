@@ -61,6 +61,21 @@ class _GroupInfoScreenState extends ConsumerState<GroupInfoScreen> {
               ),
               const SizedBox(height: 24),
               _bindingsSection(context, group),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.record_voice_over_outlined),
+                title: const Text('发言模式'),
+                subtitle: Text(_speakModeLabel(group.speakMode)),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => _pickSpeakMode(group),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('代入角色记忆'),
+                subtitle: const Text('使用成员在群聊主世界中的单聊记忆'),
+                value: group.memoryEnabled,
+                onChanged: (enabled) => _setMemberMemory(group.id, enabled),
+              ),
               const SizedBox(height: 24),
               _autoSpeakSection(context, group, members),
               const SizedBox(height: 24),
@@ -89,6 +104,69 @@ class _GroupInfoScreenState extends ConsumerState<GroupInfoScreen> {
         },
       ),
     );
+  }
+
+  String _speakModeLabel(String mode) => switch (mode) {
+        'turn' => '轮流发言（按成员顺序依次回复）',
+        'call' => '点名发言（使用 @角色名 指定回复）',
+        _ => '自动模式（由 AI 决定合适角色发言）',
+      };
+
+  Future<void> _pickSpeakMode(Group group) async {
+    final db = ref.read(dbProvider);
+    final selected = await showModalBottomSheet<String>(
+      context: context,
+      useRootNavigator: false,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: Text('选择发言模式',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            ),
+            for (final item in const [
+              ('auto', '自动模式', '由 AI 决定一个或多个合适角色发言'),
+              ('turn', '轮流发言', '按成员顺序依次回复'),
+              ('call', '点名发言', '输入 @角色名 指定谁来回复'),
+            ])
+              ListTile(
+                leading: Icon(
+                  group.speakMode == item.$1
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_off,
+                ),
+                title: Text(item.$2),
+                subtitle: Text(item.$3),
+                onTap: () => Navigator.of(sheetContext).pop(item.$1),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (selected == null || selected == group.speakMode) return;
+    try {
+      await db.updateGroup(
+        group.id,
+        GroupsCompanion(speakMode: Value(selected)),
+      );
+      if (mounted) ref.invalidate(groupProvider(group.id));
+    } catch (e) {
+      if (mounted) await showErrorDialog(context, '切换发言模式失败：$e');
+    }
+  }
+
+  Future<void> _setMemberMemory(String groupId, bool enabled) async {
+    try {
+      await ref.read(dbProvider).updateGroup(
+        groupId,
+        GroupsCompanion(memoryEnabled: Value(enabled)),
+      );
+      if (mounted) ref.invalidate(groupProvider(groupId));
+    } catch (e) {
+      if (mounted) await showErrorDialog(context, '保存记忆设置失败：$e');
+    }
   }
 
   Widget _header(
@@ -183,34 +261,39 @@ class _GroupInfoScreenState extends ConsumerState<GroupInfoScreen> {
   }
 
   Future<void> _rename(Group group) async {
+    final db = ref.read(dbProvider);
     final controller = TextEditingController(text: group.name);
-    final ok = await showDialog<bool>(
-      context: context,
-      useRootNavigator: false,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('修改群名称'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: '群名称'),
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        useRootNavigator: false,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('修改群名称'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: '群名称'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('保存'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    final name = controller.text.trim();
-    if (name.isEmpty) return;
-    await GroupRepository(ref.read(dbProvider)).renameGroup(widget.groupId, name);
-    ref.invalidate(groupProvider(widget.groupId));
+      );
+      if (ok != true) return;
+      final name = controller.text.trim();
+      if (name.isEmpty) return;
+      await GroupRepository(db).renameGroup(widget.groupId, name);
+      if (mounted) ref.invalidate(groupProvider(widget.groupId));
+    } finally {
+      controller.dispose();
+    }
   }
 
   Widget _bindingsSection(BuildContext context, Group group) {
@@ -260,6 +343,7 @@ class _GroupInfoScreenState extends ConsumerState<GroupInfoScreen> {
       worldIds: selected,
       worldbookIds: worldbookIds,
     );
+    if (mounted) ref.invalidate(groupProvider(widget.groupId));
   }
 
   Future<void> _editWorldbooks(Group group) async {
@@ -280,6 +364,7 @@ class _GroupInfoScreenState extends ConsumerState<GroupInfoScreen> {
       worldIds: worldIds,
       worldbookIds: selected,
     );
+    if (mounted) ref.invalidate(groupProvider(widget.groupId));
   }
 
   List<Map<String, dynamic>> _parseRules(Group group) {

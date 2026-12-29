@@ -36,24 +36,31 @@ class _WorldEditScreenState extends ConsumerState<WorldEditScreen> {
   }
 
   Future<void> _load() async {
-    final world = await ref.read(dbProvider).getWorld(widget.worldId!);
-    if (world == null) return;
+    final db = ref.read(dbProvider);
+    final world = await db.getWorld(widget.worldId!);
+    if (world == null || !mounted) return;
     _name.text = world.name;
     _description.text = world.description ?? '';
     _rules.text = _field(world.rulesJson);
     _initialState.text = _field(world.initialStateJson);
-    final bookIds =
-        await ref.read(dbProvider).getWorldWorldbookIds(widget.worldId!);
+    final bookIds = await db.getWorldWorldbookIds(widget.worldId!);
+    if (!mounted) return;
     _worldbookIds
       ..clear()
       ..addAll(bookIds);
-    if (mounted) setState(() {});
+    setState(() {});
   }
 
   String _field(String json) {
     try {
-      final map = jsonDecode(json) as Map<String, dynamic>;
-      return (map['text'] ?? '').toString();
+      final map = jsonDecode(json);
+      if (map is Map<String, dynamic>) {
+        if (map.containsKey('text')) return (map['text'] ?? '').toString();
+        if (map.isNotEmpty) {
+          return const JsonEncoder.withIndent('  ').convert(map);
+        }
+      }
+      return '';
     } catch (_) {
       return '';
     }
@@ -96,8 +103,8 @@ class _WorldEditScreenState extends ConsumerState<WorldEditScreen> {
         ));
       }
       await db.setWorldWorldbooks(worldId, _worldbookIds, now);
-      ref.invalidate(worldProvider(worldId));
       if (mounted) {
+        ref.invalidate(worldProvider(worldId));
         await showSuccessDialog(context, '已保存');
         if (mounted) context.pop();
       }

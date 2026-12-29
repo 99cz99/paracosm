@@ -15,6 +15,7 @@ String exportWorldbookJson({
   }
   final entries = book['entries'];
   return jsonEncode({
+    ...book,
     'name': name,
     'description': description,
     'entries': entries is List ? entries : const <dynamic>[],

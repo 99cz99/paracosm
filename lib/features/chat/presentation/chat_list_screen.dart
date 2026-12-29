@@ -159,7 +159,44 @@ class ChatListScreen extends ConsumerWidget {
 
     try {
       final db = ref.read(dbProvider);
-      const worldKey = ''; // 新单聊 = 默认（无世界）
+      final adaptations = await db.watchAdaptationsFor(character.id).first;
+      if (!context.mounted) return;
+      final bound = adaptations
+          .where((a) => a.adaptation.worldId.isNotEmpty)
+          .toList();
+
+      String? selectedWorldId;
+      if (bound.isNotEmpty) {
+        final chosen = await showDialog<String>(
+          context: context,
+          useRootNavigator: false,
+          builder: (dialogContext) => SimpleDialog(
+            title: const Text('选择世界'),
+            children: [
+              SimpleDialogOption(
+                onPressed: () => Navigator.of(dialogContext).pop(''),
+                child: const ListTile(
+                  leading: Icon(Icons.person),
+                  title: Text('默认（无世界）'),
+                ),
+              ),
+              for (final a in bound)
+                SimpleDialogOption(
+                  onPressed: () =>
+                      Navigator.of(dialogContext).pop(a.adaptation.worldId),
+                  child: ListTile(
+                    leading: const Icon(Icons.public),
+                    title: Text(a.worldName ?? a.adaptation.worldId),
+                  ),
+                ),
+            ],
+          ),
+        );
+        if (chosen == null || !context.mounted) return;
+        selectedWorldId = chosen.isEmpty ? null : chosen;
+      }
+
+      final worldKey = selectedWorldId ?? '';
       final hasMemory = await db.hasCharacterMemory(character.id, worldKey);
 
       var freshStart = false;
@@ -175,11 +212,16 @@ class ChatListScreen extends ConsumerWidget {
         await db.resetCharacterRelation(character.id, worldKey);
         await db.resetCharacterMemory(character.id, worldKey);
         await db.resetCharacterAffinity(character.id, worldKey);
-        final existing = await db.getSessionForCharacter(character.id, null);
+        final existing =
+            await db.getSessionForCharacter(character.id, selectedWorldId);
         if (existing != null) await db.deleteSession(existing.id);
-        sessionId = await repo.createSession(character.id);
+        sessionId =
+            await repo.createSession(character.id, worldId: selectedWorldId);
       } else {
-        sessionId = await repo.getOrCreateSession(character.id);
+        sessionId = await repo.getOrCreateSession(
+          character.id,
+          worldId: selectedWorldId,
+        );
       }
       if (context.mounted) context.push('/chat/$sessionId');
     } catch (e) {

@@ -6,6 +6,7 @@ import 'package:paracosm/features/story/data/story_repository.dart';
 import 'package:paracosm/features/story/data/story_service.dart';
 
 class _FakeStoryProvider implements LlmProvider {
+  String? prompt;
   @override
   String get id => 'fake-story';
 
@@ -14,6 +15,7 @@ class _FakeStoryProvider implements LlmProvider {
 
   @override
   Stream<ChatChunk> streamChat(ChatRequest request) async* {
+    prompt = request.messages.single.content;
     yield ChatChunk(
       textDelta: '{"narrative":"你走进了一间教室。","choices":["坐下","离开"]}',
     );
@@ -43,6 +45,31 @@ Future<AppDatabase> _db() async {
 }
 
 void main() {
+  test('generation uses the selected option from each parent', () async {
+    final db = await _db();
+    addTearDown(db.close);
+    final repo = StoryRepository(db);
+    final root = await repo.addNode(
+      storyId: 's1', narrative: '抵达码头', choices: ['登船', '步行'], depth: 0,
+    );
+    final child = await repo.addNode(
+      storyId: 's1', parentId: root, narrative: '走进森林',
+      choices: ['点灯', '回头'], chosenIndex: 1, depth: 1,
+    );
+    final service = StoryService(db);
+    final provider = _FakeStoryProvider();
+    await service.generateNode(
+      storyId: 's1', provider: provider, parentNodeId: child, chosenIndex: 0,
+    );
+    expect(provider.prompt, contains('抵达码头\n（用户选择了：步行）'));
+    expect(provider.prompt, contains('走进森林\n（用户选择了：点灯）'));
+    expect(provider.prompt, isNot(contains('用户选择了：回头')));
+
+    await service.generateNode(storyId: 's1', provider: provider, startAtRoot: true);
+    expect(provider.prompt, contains('请生成开场剧情'));
+    expect(provider.prompt, isNot(contains('走进森林')));
+  });
+
   test('generateNode parses narrative + choices', () async {
     final db = await _db();
     final result =

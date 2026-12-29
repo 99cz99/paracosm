@@ -65,6 +65,18 @@ class CharacterRepository {
     String? sourcePath,
     String sourceType = 'sillytavern',
   }) async {
+    final (id, oldAvatar) = await _db.transaction(
+      () => _importCharacter(imported, sourcePath, sourceType),
+    );
+    await _deleteAvatar(oldAvatar);
+    return id;
+  }
+
+  Future<(String, String?)> _importCharacter(
+    ImportedCharacter imported,
+    String? sourcePath,
+    String sourceType,
+  ) async {
     final now = DateTime.now().millisecondsSinceEpoch;
 
     // Skill state (references/affinity.json) rides along in the persona JSON
@@ -80,8 +92,7 @@ class CharacterRepository {
       core['regex_scripts'] = imported.regexScripts;
     }
 
-    // Re-importing a same-named character overwrites it in place (keeping its
-    // id so sessions/memory/avatar/pin survive) instead of duplicating it.
+    // Only an unambiguous user-character match is safe to update in place.
     final existing = await _db.getCharacterByName(imported.name);
     final id = existing?.id ?? _uuid.v4();
 
@@ -89,8 +100,7 @@ class CharacterRepository {
     String? avatarPath;
     if (imported.avatarBytes != null) {
       try {
-        avatarPath = await saveAvatar(imported.avatarBytes!,
-            oldPath: existing?.avatarPath);
+        avatarPath = await saveAvatar(imported.avatarBytes!);
       } catch (_) {}
     }
 
@@ -119,7 +129,17 @@ class CharacterRepository {
         ),
       );
       final adaptation = await _db.getAdaptation(existing.id, '');
-      if (adaptation != null) {
+      final importedPersona =
+          (imported.adaptation['persona'] ?? '').toString().trim();
+      if (adaptation == null) {
+        await _db.upsertAdaptation(CharacterAdaptationsCompanion.insert(
+          id: _uuid.v4(),
+          characterId: existing.id,
+          adaptationJson: jsonEncode(imported.adaptation),
+          createdAt: now,
+          updatedAt: now,
+        ));
+      } else if (importedPersona.isNotEmpty) {
         await _db.upsertAdaptation(CharacterAdaptationsCompanion.insert(
           id: adaptation.id,
           characterId: existing.id,
@@ -128,7 +148,7 @@ class CharacterRepository {
           updatedAt: now,
         ));
       }
-      return existing.id;
+      return (existing.id, avatarPath == null ? null : existing.avatarPath);
     }
 
     await _db.insertCharacter(CharactersCompanion.insert(
@@ -157,7 +177,7 @@ class CharacterRepository {
       updatedAt: now,
     ));
 
-    return id;
+    return (id, null);
   }
 
   /// Saves gallery images into `documents/character_images/<id>/` and returns
@@ -234,6 +254,11 @@ class CharacterRepository {
     await avatarDir.create(recursive: true);
     final file = File(p.join(avatarDir.path, '${_uuid.v4()}.png'));
     await file.writeAsBytes(resizeAvatarPng(bytes));
+    await _deleteAvatar(oldPath);
+    return file.path;
+  }
+
+  Future<void> _deleteAvatar(String? oldPath) async {
     if (oldPath != null && oldPath.isNotEmpty) {
       try {
         await File(oldPath).delete();
@@ -241,7 +266,6 @@ class CharacterRepository {
         // Best-effort: a missing/held old file shouldn't fail the save.
       }
     }
-    return file.path;
   }
 
   Future<void> updateCharacter(String id, CharactersCompanion entry) =>

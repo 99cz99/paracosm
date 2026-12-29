@@ -22,13 +22,19 @@ WorldsCompanion? parseWorldJson(String json) {
   try {
     final data = jsonDecode(json);
     if (data is! Map<String, dynamic>) return null;
+    final isWorld = data['type'] == 'paracosm_world' ||
+        data.containsKey('rulesJson') ||
+        data.containsKey('initialStateJson') ||
+        data.containsKey('npcPoolJson');
+    if (!isWorld) return null;
     final name = (data['name'] ?? '').toString().trim();
     if (name.isEmpty) return null;
+    final rawDesc = data['description']?.toString().trim();
     final now = DateTime.now().millisecondsSinceEpoch;
     return WorldsCompanion.insert(
       id: const Uuid().v4(),
       name: name,
-      description: Value((data['description'] as String?)?.trim()),
+      description: Value(rawDesc == null || rawDesc.isEmpty ? null : rawDesc),
       rulesJson: Value(_normalizeTextField(data['rulesJson'])),
       initialStateJson: Value(_normalizeTextField(data['initialStateJson'])),
       npcPoolJson: Value(_normalizeTextField(data['npcPoolJson'])),

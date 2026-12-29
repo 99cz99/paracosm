@@ -2,13 +2,54 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_widget_from_html_core/flutter_widget_from_html_core.dart';
 import 'package:path/path.dart' as p;
 
+import '../../../assistant/data/assistant_tools.dart';
 import '../../../contacts/presentation/widgets/character_avatar.dart';
 import '../../../../core/utils/html_sanitize.dart';
+import '../../../../core/utils/dialogs.dart';
 import '../../../../core/utils/regex_scripts.dart';
 import '../../../../core/widgets/markdown_text.dart';
+
+/// Splits `<think>...</think>` (and `<thought>` / `<reasoning>`) blocks from a
+/// reply so reasoning models can render their chain-of-thought in a collapsible
+/// card without cluttering the main message body. Handles unclosed tags while
+/// streaming.
+({String? thinking, String answer, bool isThinkingOpen}) splitThinkBlocks(
+  String raw,
+) {
+  final closedPattern = RegExp(
+    r'<(think|thought|reasoning)>([\s\S]*?)</\1>',
+    caseSensitive: false,
+  );
+  final thoughts = <String>[];
+  var rest = raw.replaceAllMapped(closedPattern, (m) {
+    final body = (m.group(2) ?? '').trim();
+    if (body.isNotEmpty) thoughts.add(body);
+    return '';
+  });
+
+  var isOpen = false;
+  final openMatch = RegExp(
+    r'<(think|thought|reasoning)>([\s\S]*)$',
+    caseSensitive: false,
+  ).firstMatch(rest);
+  if (openMatch != null) {
+    isOpen = true;
+    final partial = (openMatch.group(2) ?? '').trim();
+    if (partial.isNotEmpty) thoughts.add(partial);
+    rest = rest.substring(0, openMatch.start);
+  }
+
+  final thinking = thoughts.isEmpty ? null : thoughts.join('\n\n');
+  return (
+    thinking: thinking,
+    answer: rest.trim(),
+    isThinkingOpen: isOpen,
+  );
+}
 
 class MessageBubble extends StatelessWidget {
   const MessageBubble({
@@ -134,8 +175,50 @@ class MessageBubble extends StatelessWidget {
   }
 
   Widget _buildBody(BuildContext context) {
+    final hadActionTag =
+        role == 'assistant' && content.toLowerCase().contains('<paracosm_action>');
+    final rawContent =
+        role == 'assistant' ? stripAssistantActionTags(content) : content;
     final processed =
-        applyRegexScripts(regexScripts, content, role: role, depth: depth);
+        applyRegexScripts(regexScripts, rawContent, role: role, depth: depth);
+    final split = role == 'assistant'
+        ? splitThinkBlocks(processed)
+        : (thinking: null, answer: processed, isThinkingOpen: false);
+    final hasThink = split.thinking != null || split.isThinkingOpen;
+    final displayText = hasThink ? split.answer : processed;
+
+    Widget buildMain() {
+      if (displayText.isEmpty && hasThink) return const SizedBox.shrink();
+      if (displayText.isEmpty && hadActionTag) {
+        return Text(
+          isStreaming ? '正在准备操作…' : '已生成待确认操作，请在下方卡片查看。',
+          style: TextStyle(
+            fontSize: 13,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        );
+      }
+      return _staticBody(context, displayText);
+    }
+
+    if (!hasThink) return buildMain();
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _ThinkBlockCard(
+          thinking: split.thinking ?? '',
+          isStreaming: isStreaming && split.isThinkingOpen,
+        ),
+        if (displayText.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          buildMain(),
+        ],
+      ],
+    );
+  }
+
+  Widget _staticBody(BuildContext context, String processed) {
     if (_hasHtml(processed)) {
       return _buildHtml(context, processed);
     }
@@ -312,7 +395,10 @@ class MessageBubble extends StatelessWidget {
             child: Image.file(
               File(content),
               fit: BoxFit.contain,
-              errorBuilder: (_, _, _) => const SizedBox.shrink(),
+              errorBuilder: (_, _, _) => const Padding(
+                padding: EdgeInsets.all(12),
+                child: Text('图片无法读取，请重新导入对应资源'),
+              ),
             ),
           ),
         ),
@@ -324,7 +410,18 @@ class MessageBubble extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     return Align(
       alignment: role == 'user' ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
+      child: InkWell(
+        onTap: () async {
+          try {
+            await const MethodChannel('com.paracosm/attachments')
+                .invokeMethod<void>('open', {'path': content, 'filename': _filename()});
+          } catch (_) {
+            if (context.mounted) {
+              await showErrorDialog(context, '附件不存在或没有可用的打开方式');
+            }
+          }
+        },
+        child: Container(
         margin: const EdgeInsets.symmetric(vertical: 4, horizontal: 12),
         padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 14),
         decoration: BoxDecoration(
@@ -338,6 +435,7 @@ class MessageBubble extends StatelessWidget {
             const SizedBox(width: 8),
             Flexible(child: Text(_filename(), overflow: TextOverflow.ellipsis)),
           ],
+        ),
         ),
       ),
     );
@@ -367,4 +465,91 @@ class _HtmlView extends StatelessWidget {
   @override
   Widget build(BuildContext context) =>
       HtmlWidget(html, textStyle: textStyle, buildAsync: false);
+}
+
+class _ThinkBlockCard extends StatefulWidget {
+  const _ThinkBlockCard({
+    required this.thinking,
+    required this.isStreaming,
+  });
+
+  final String thinking;
+  final bool isStreaming;
+
+  @override
+  State<_ThinkBlockCard> createState() => _ThinkBlockCardState();
+}
+
+class _ThinkBlockCardState extends State<_ThinkBlockCard> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final label = widget.isStreaming ? '思考中…' : '思考过程';
+    return Container(
+      decoration: BoxDecoration(
+        color: scheme.surface.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: scheme.outlineVariant.withValues(alpha: 0.6)),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          InkWell(
+            borderRadius: BorderRadius.circular(10),
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (widget.isStreaming)
+                    const Padding(
+                      padding: EdgeInsets.only(right: 6),
+                      child: SizedBox(
+                        width: 12,
+                        height: 12,
+                        child: CircularProgressIndicator(strokeWidth: 1.8),
+                      ),
+                    )
+                  else
+                    Icon(
+                      Icons.psychology_outlined,
+                      size: 15,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  if (!widget.isStreaming) const SizedBox(width: 4),
+                  Text(
+                    label,
+                    style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(
+                    _expanded ? Icons.expand_less : Icons.expand_more,
+                    size: 16,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_expanded && widget.thinking.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+              child: SelectableText(
+                widget.thinking,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      height: 1.4,
+                    ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }

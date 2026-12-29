@@ -29,7 +29,7 @@ class WorldbookRepository {
       description: Value(draft.description),
       bookJson: Value(jsonEncode(draft.bookJson)),
       sourceType: Value(draft.sourceType),
-      sourcePath: Value(draft.sourcePath),
+      sourcePath: Value(sourcePath ?? draft.sourcePath),
       createdAt: now,
       updatedAt: now,
     ));

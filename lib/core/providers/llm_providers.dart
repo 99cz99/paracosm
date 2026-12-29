@@ -29,7 +29,8 @@ Future<LlmProviderConfig?> resolveProvider(
   }
   row ??= await db.getDefaultProviderConfig();
   if (row == null) return null;
-  final apiKey = await store.read(SecureKeyStore.keyForProvider(row.id)) ?? '';
+  final keyRef = SecureKeyStore.boundProviderKey(row.id, row.apiKeyRef);
+  final apiKey = keyRef == null ? '' : await store.read(keyRef) ?? '';
   return LlmProviderConfig(
     id: row.id,
     name: row.name,

@@ -32,7 +32,10 @@ class GroupSpeaker {
     List<({String id, String name, int joinOrder})> members,
   ) {
     if (text == null || text.isEmpty) return null;
-    for (final m in members) {
+    // Match longer names first so "@小爱同学" doesn't falsely match "@小爱".
+    final sorted = [...members]
+      ..sort((a, b) => b.name.length.compareTo(a.name.length));
+    for (final m in sorted) {
       if (m.name.isNotEmpty && text.contains('@${m.name}')) return m;
     }
     return null;

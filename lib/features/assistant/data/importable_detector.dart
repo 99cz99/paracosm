@@ -13,65 +13,72 @@ class ImportableResult {
 }
 
 /// Detects whether an assistant reply contains an importable card / world /
-/// worldbook JSON and returns its raw JSON (from a ```json fence or a bare
-/// object). Returns null when nothing importable is found.
+/// worldbook JSON and returns its raw JSON (scanning all ```json fences first,
+/// then any balanced top-level JSON objects). Returns null when nothing
+/// importable is found.
 ImportableResult? detectImportable(String content) {
-  final json = _extractJson(content);
-  if (json == null) return null;
-  final kind = _classify(json);
-  if (kind == null) return null;
-  return ImportableResult(kind, json);
-}
-
-String? _extractJson(String content) {
-  // Preferred: a ```json (or ```) code fence.
-  final fence =
-      RegExp(r'```(?:json)?\s*\n?([\s\S]*?)```').firstMatch(content);
-  if (fence != null) {
-    final fromFence = _firstJsonObject(fence.group(1)!);
-    if (fromFence != null) return fromFence;
-  }
-  // Fallback: the first balanced JSON object in the raw text.
-  return _firstJsonObject(content);
-}
-
-/// Extracts the first balanced JSON object starting at the first `{`.
-String? _firstJsonObject(String text) {
-  final start = text.indexOf('{');
-  if (start < 0) return null;
-  var depth = 0;
-  var inString = false;
-  var escaped = false;
-  for (var i = start; i < text.length; i++) {
-    final c = text[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (c == '\\') {
-        escaped = true;
-      } else if (c == '"') {
-        inString = false;
-      }
-      continue;
+  // Preferred: scan every ```json (or ```) code fence until one classifies.
+  final fenceRe = RegExp(r'```(?:json)?\s*\n?([\s\S]*?)```');
+  for (final match in fenceRe.allMatches(content)) {
+    final body = match.group(1);
+    if (body == null) continue;
+    for (final candidate in _allJsonObjects(body)) {
+      final kind = _classify(candidate);
+      if (kind != null) return ImportableResult(kind, candidate);
     }
-    if (c == '"') {
-      inString = true;
-    } else if (c == '{') {
-      depth++;
-    } else if (c == '}') {
-      depth--;
-      if (depth == 0) {
-        final candidate = text.substring(start, i + 1);
-        try {
-          jsonDecode(candidate);
-          return candidate;
-        } catch (_) {
-          return null;
+  }
+  // Fallback: scan balanced JSON objects in the raw text.
+  for (final candidate in _allJsonObjects(content)) {
+    final kind = _classify(candidate);
+    if (kind != null) return ImportableResult(kind, candidate);
+  }
+  return null;
+}
+
+/// Yields all top-level balanced, valid JSON objects in [text] in order.
+Iterable<String> _allJsonObjects(String text) sync* {
+  var pos = 0;
+  while (pos < text.length) {
+    final start = text.indexOf('{', pos);
+    if (start < 0) return;
+    var depth = 0;
+    var inString = false;
+    var escaped = false;
+    var foundEnd = -1;
+    for (var i = start; i < text.length; i++) {
+      final c = text[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (c == '\\') {
+          escaped = true;
+        } else if (c == '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (c == '"') {
+        inString = true;
+      } else if (c == '{') {
+        depth++;
+      } else if (c == '}') {
+        depth--;
+        if (depth == 0) {
+          foundEnd = i;
+          break;
         }
       }
     }
+    if (foundEnd < 0) return;
+    final candidate = text.substring(start, foundEnd + 1);
+    try {
+      jsonDecode(candidate);
+      yield candidate;
+      pos = foundEnd + 1;
+    } catch (_) {
+      pos = start + 1;
+    }
   }
-  return null;
 }
 
 ImportableKind? _classify(String json) {
@@ -83,8 +90,11 @@ ImportableKind? _classify(String json) {
         (map.containsKey('rulesJson') && map.containsKey('initialStateJson'))) {
       return ImportableKind.world;
     }
-    // Worldbook: an entries array.
-    if (map['entries'] is List) return ImportableKind.worldbook;
+    // Worldbook: an entries array or ST-style keyed entries map.
+    final entries = map['entries'];
+    if (entries is List || (entries is Map && entries.isNotEmpty)) {
+      return ImportableKind.worldbook;
+    }
     // Character card: SillyTavern V2/V3 wrap fields under `data`, V1 is flat
     // (mirror StCardParser.parseMap). `name` may sit at the top level beside
     // `data` on non-standard cards — accept both.

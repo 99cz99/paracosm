@@ -2,8 +2,26 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:paracosm/core/import/st_card_parser.dart';
+import 'package:paracosm/core/import/character_exporter.dart';
 
 void main() {
+  test('standard V3 data.assets survives import, edit and export', () {
+    final uri = 'data:image/png;base64,${base64Encode([1, 2, 3])}';
+    final parsed = StCardParser().parseMap({
+      'spec': 'chara_card_v3', 'spec_version': '3.0',
+      'data': {'name': 'Asset', 'assets': [
+        {'type': 'icon', 'name': 'main', 'uri': uri, 'ext': 'png'},
+        {'type': 'emotion', 'name': 'happy', 'uri': uri, 'ext': 'png'},
+      ]},
+    });
+    expect(parsed.avatarBytes, [1, 2, 3]);
+    expect(parsed.gallery.single.name, 'happy');
+    final exported = CharacterExporter().exportToJson(name: 'Edited', core: parsed.core);
+    final restored = StCardParser().parse(exported);
+    expect(restored.name, 'Edited');
+    expect(restored.avatarBytes, [1, 2, 3]);
+    expect(restored.gallery.single.bytes, [1, 2, 3]);
+  });
   test('parses V3 assets: icon → avatar, emotion → gallery', () {
     final iconB64 = base64.encode([1, 2, 3, 4]);
     final happyB64 = base64.encode([5, 6, 7, 8]);

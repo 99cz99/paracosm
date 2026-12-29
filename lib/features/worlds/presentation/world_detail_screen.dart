@@ -39,13 +39,14 @@ class WorldDetailScreen extends ConsumerWidget {
         error: (e, _) => Center(child: Text('加载失败：$e')),
         data: (world) {
           if (world == null) return const Center(child: Text('世界不存在'));
-          return _build(context, world);
+          final books = ref.watch(worldWorldbooksProvider(worldId)).value ?? const [];
+          return _build(context, world, books);
         },
       ),
     );
   }
 
-  Widget _build(BuildContext context, World w) {
+  Widget _build(BuildContext context, World w, List<Worldbook> books) {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -56,6 +57,25 @@ class WorldDetailScreen extends ConsumerWidget {
         ],
         ..._section(context, '规则', _field(w.rulesJson)),
         ..._section(context, '初始状态', _field(w.initialStateJson)),
+        ..._section(context, 'NPC 池', _field(w.npcPoolJson)),
+        if (books.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          Text('绑定世界书', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              for (final b in books)
+                ActionChip(
+                  avatar: const Icon(Icons.menu_book, size: 16),
+                  label: Text(b.name),
+                  onPressed: () =>
+                      context.push('/worlds/worldbooks/${b.id}/edit'),
+                ),
+            ],
+          ),
+        ],
       ],
     );
   }
@@ -72,8 +92,14 @@ class WorldDetailScreen extends ConsumerWidget {
 
   String _field(String json) {
     try {
-      final map = jsonDecode(json) as Map<String, dynamic>;
-      return (map['text'] ?? '').toString();
+      final map = jsonDecode(json);
+      if (map is Map<String, dynamic>) {
+        if (map.containsKey('text')) return (map['text'] ?? '').toString();
+        if (map.isNotEmpty) {
+          return const JsonEncoder.withIndent('  ').convert(map);
+        }
+      }
+      return '';
     } catch (_) {
       return '';
     }

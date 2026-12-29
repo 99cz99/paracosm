@@ -5,6 +5,8 @@ import 'package:go_router/go_router.dart';
 import '../../../core/db/database.dart';
 import '../../../core/utils/app_exception.dart';
 import '../../../core/utils/dialogs.dart';
+import '../../../core/widgets/markdown_text.dart';
+import '../../chat/presentation/widgets/message_bubble.dart';
 import '../../contacts/presentation/widgets/character_avatar.dart';
 import 'group_chat_controller.dart';
 import 'group_providers.dart';
@@ -26,14 +28,17 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
   void dispose() {
     // Stop any in-flight stream when leaving the group chat.
     // ref is unsafe inside dispose, so cancel via the notifier captured in build.
-    _controller?.cancel();
+    _controller?.cancel(widget.groupId);
     _inputController.dispose();
     super.dispose();
   }
 
   Future<void> _send() async {
     final text = _inputController.text;
-    if (text.trim().isEmpty) return;
+    if (text.trim().isEmpty ||
+        ref.read(groupChatControllerProvider.notifier).isBusy) {
+      return;
+    }
     _inputController.clear();
     try {
       await ref
@@ -49,7 +54,8 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
     }
   }
 
-  void _cancel() => ref.read(groupChatControllerProvider.notifier).cancel();
+  void _cancel() =>
+      ref.read(groupChatControllerProvider.notifier).cancel(widget.groupId);
 
   @override
   Widget build(BuildContext context) {
@@ -68,6 +74,7 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
     final isStreaming = chatState.isGenerating &&
         chatState.streamingGroupId == widget.groupId;
     final segments = chatState.streamingSegments;
+    final streamingCount = isStreaming ? (segments.isEmpty ? 1 : segments.length) : 0;
 
     return Scaffold(
       appBar: AppBar(
@@ -96,9 +103,18 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
               data: (_) => ListView.builder(
                 reverse: true,
                 padding: const EdgeInsets.symmetric(vertical: 12),
-                itemCount: reversed.length + (isStreaming ? segments.length : 0),
+                itemCount: reversed.length + streamingCount,
                 itemBuilder: (context, index) {
-                  if (isStreaming && index < segments.length) {
+                  if (isStreaming && index < streamingCount) {
+                    if (segments.isEmpty) {
+                      return _bubble(
+                        context,
+                        '',
+                        '',
+                        isUser: false,
+                        isStreaming: true,
+                      );
+                    }
                     final seg = segments[segments.length - 1 - index];
                     final member = memberById[seg.speakerId];
                     return _bubble(
@@ -106,12 +122,12 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
                       member?.character.name ?? '',
                       seg.content,
                       isUser: false,
+                      isStreaming: true,
                       avatarName: member?.character.name,
                       avatarPath: member?.character.avatarPath,
                     );
                   }
-                  final msg =
-                      reversed[isStreaming ? index - segments.length : index];
+                  final msg = reversed[index - streamingCount];
                   if (msg.type == 'command_reply' || msg.role == 'system') {
                     return _systemBubble(context, msg.content);
                   }
@@ -142,11 +158,62 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
     String speaker,
     String content, {
     required bool isUser,
+    bool isStreaming = false,
     String? avatarName,
     String? avatarPath,
   }) {
     final scheme = Theme.of(context).colorScheme;
     final showTyping = content.isEmpty && !isUser;
+
+    Widget buildContent() {
+      if (showTyping) {
+        return const SizedBox(
+          width: 16,
+          height: 16,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        );
+      }
+      if (isUser) return MarkdownSelectableText(content);
+      final split = splitThinkBlocks(content);
+      final hasThink = split.thinking != null || split.isThinkingOpen;
+      final answer = hasThink ? split.answer : content;
+      if (!hasThink) return MarkdownSelectableText(answer);
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Theme(
+            data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+            child: ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              childrenPadding: const EdgeInsets.only(bottom: 4),
+              dense: true,
+              title: Text(
+                isStreaming && split.isThinkingOpen ? '思考中…' : '思考过程',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              children: [
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: SelectableText(
+                    split.thinking ?? '',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: scheme.onSurfaceVariant,
+                      height: 1.45,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (answer.isNotEmpty) MarkdownSelectableText(answer),
+        ],
+      );
+    }
 
     final bubble = Container(
       margin: const EdgeInsets.symmetric(vertical: 2),
@@ -156,13 +223,7 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
         color: isUser ? scheme.primaryContainer : scheme.surfaceContainerHighest,
         borderRadius: BorderRadius.circular(16),
       ),
-      child: showTyping
-          ? const SizedBox(
-              width: 16,
-              height: 16,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            )
-          : Text(content),
+      child: buildContent(),
     );
 
     final nameLabel = speaker.isEmpty
@@ -239,7 +300,8 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
   }
 
   Widget _inputBar() {
-    final isStreaming = ref.watch(groupChatControllerProvider).isGenerating;
+    final chat = ref.watch(groupChatControllerProvider);
+    final isStreaming = chat.isGenerating && chat.streamingGroupId == widget.groupId;
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
@@ -255,14 +317,14 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
                   border: OutlineInputBorder(),
                   isDense: true,
                 ),
-                onSubmitted: (_) => isStreaming ? null : _send(),
+                onSubmitted: (_) => chat.isGenerating ? null : _send(),
                 onTapOutside: (_) =>
                     FocusManager.instance.primaryFocus?.unfocus(),
               ),
             ),
             const SizedBox(width: 8),
             IconButton.filled(
-              onPressed: isStreaming ? _cancel : _send,
+              onPressed: isStreaming ? _cancel : chat.isGenerating ? null : _send,
               icon: Icon(isStreaming ? Icons.stop : Icons.send),
             ),
           ],

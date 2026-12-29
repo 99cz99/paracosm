@@ -25,11 +25,17 @@ import '../../../core/utils/app_exception.dart';
 import '../../../core/utils/dialogs.dart';
 import '../../../core/widgets/color_field.dart';
 import '../data/session_exporter.dart';
+import '../data/chat_bundle.dart';
+import '../data/sillytavern_chat_archive.dart';
 import '../data/session_repository.dart';
 import 'chat_controller.dart';
 import 'chat_providers.dart';
+import 'memory_editor_sheet.dart';
 import 'widgets/message_bubble.dart';
+import 'widgets/token_detail_sheet.dart';
+import '../../assistant/data/assistant_tools.dart';
 import '../../assistant/data/importable_detector.dart';
+import '../../assistant/presentation/widgets/assistant_action_card.dart';
 import '../../contacts/data/character_repository.dart';
 import '../../contacts/presentation/contacts_providers.dart';
 import '../../worlds/data/world_exporter.dart';
@@ -62,16 +68,35 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   List<SlashCommand> _slashMatches = const [];
   int _slashIndex = 0;
   bool _suppressSlash = false;
+  bool _showScrollToBottom = false;
 
   @override
   void initState() {
     super.initState();
     // Rebuild on every keystroke so the token chip tracks the input text.
     _inputController.addListener(_onInputTick);
+    _listController.addListener(_onListScroll);
   }
 
   void _onInputTick() {
     if (mounted) setState(() {});
+  }
+
+  void _onListScroll() {
+    if (!_listController.hasClients) return;
+    final away = _listController.offset > 120;
+    if (away != _showScrollToBottom && mounted) {
+      setState(() => _showScrollToBottom = away);
+    }
+  }
+
+  void _scrollToBottom() {
+    if (!_listController.hasClients) return;
+    _listController.animateTo(
+      0,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOut,
+    );
   }
 
   @override
@@ -79,6 +104,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     // The chat controller is global; leaving this screen must NOT cancel an
     // in-flight reply (the user can background the app and let it finish).
     // `sendMessage` already guards persisting against deleted sessions.
+    _listController.removeListener(_onListScroll);
     _inputFocus.dispose();
     _inputController.dispose();
     _listController.dispose();
@@ -88,9 +114,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   Future<void> _send() async {
     final text = _inputController.text;
     if (text.trim().isEmpty && _pending.isEmpty) return;
+    final controller = ref.read(chatControllerProvider.notifier);
+    if (controller.isBusy(widget.sessionId)) return;
     _inputController.clear();
+    _scrollToBottom();
     try {
-      final controller = ref.read(chatControllerProvider.notifier);
       if (_pending.isNotEmpty) {
         final images = [for (final a in _pending) if (a.isImage) a.path];
         final files = [
@@ -120,6 +148,163 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   void _cancel() =>
       ref.read(chatControllerProvider.notifier).cancel(widget.sessionId);
+
+  ({List<String> swipes, int index, bool isImported})? _parseSwipeInfo(
+      String rawMetadata) {
+    if (!rawMetadata.contains('"swipes"')) return null;
+    try {
+      final decoded = jsonDecode(rawMetadata);
+      if (decoded is! Map) return null;
+      final native = decoded['swipes'];
+      if (native is List && native.isNotEmpty) {
+        final list = native.map((e) => e.toString()).toList();
+        final rawId = decoded['swipe_id'];
+        final idx = rawId is int ? rawId.clamp(0, list.length - 1) : list.length - 1;
+        return (swipes: list, index: idx, isImported: false);
+      }
+      final st = decoded['sillytavern'];
+      if (st is Map && st['swipes'] is List && (st['swipes'] as List).isNotEmpty) {
+        final list = (st['swipes'] as List).map((e) => e.toString()).toList();
+        final rawId = st['swipe_id'];
+        final idx = rawId is int ? rawId.clamp(0, list.length - 1) : 0;
+        return (swipes: list, index: idx, isImported: true);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> _selectSwipe(String messageId, int index) async {
+    try {
+      if (ref.read(chatControllerProvider.notifier).isBusy(widget.sessionId)) {
+        return;
+      }
+      await SessionRepository(ref.read(dbProvider))
+          .selectSwipe(messageId, index);
+    } catch (error) {
+      if (mounted) {
+        await showErrorDialog(
+          context,
+          error is AppException ? error.message : '切换失败：$error',
+        );
+      }
+    }
+  }
+
+  Future<void> _showSwipeSheet(
+    String messageId,
+    ({List<String> swipes, int index, bool isImported}) info,
+  ) async {
+    final selected = await showModalBottomSheet<int>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: ListView.builder(
+          itemCount: info.swipes.length,
+          itemBuilder: (_, index) => ListTile(
+            selected: info.index == index,
+            title: Text('候选 ${index + 1}'),
+            subtitle: Text(
+              info.swipes[index],
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+            ),
+            onTap: () => Navigator.of(sheetContext).pop(index),
+          ),
+        ),
+      ),
+    );
+    if (selected == null || !mounted) return;
+    await _selectSwipe(messageId, selected);
+  }
+
+  Future<void> _regenerateLastReply() async {
+    try {
+      await ref
+          .read(chatControllerProvider.notifier)
+          .regenerateLastReply(widget.sessionId);
+    } catch (e) {
+      if (mounted) {
+        await showErrorDialog(
+          context,
+          e is AppException ? e.message : '重新生成失败：$e',
+        );
+      }
+    }
+  }
+
+  Map<String, dynamic> _parseAssistantActionStates(String metadataJson) {
+    try {
+      final decoded = jsonDecode(metadataJson);
+      if (decoded is Map && decoded['assistant_actions'] is Map) {
+        return Map<String, dynamic>.from(decoded['assistant_actions'] as Map);
+      }
+    } catch (_) {}
+    return const {};
+  }
+
+  Future<void> _saveAssistantActionState(
+    String messageId,
+    int actionIndex,
+    AssistantActionStatus status,
+    String? statusMessage,
+  ) async {
+    final db = ref.read(dbProvider);
+    final msg = await db.getMessage(messageId);
+    if (msg == null) return;
+    Map<String, dynamic> meta;
+    try {
+      final decoded = jsonDecode(msg.metadata);
+      meta = decoded is Map
+          ? Map<String, dynamic>.from(decoded)
+          : <String, dynamic>{};
+    } catch (_) {
+      meta = <String, dynamic>{};
+    }
+    final states = meta['assistant_actions'] is Map
+        ? Map<String, dynamic>.from(meta['assistant_actions'] as Map)
+        : <String, dynamic>{};
+    states['$actionIndex'] = {
+      'status': status.name,
+      'message': ?statusMessage,
+    };
+    meta['assistant_actions'] = states;
+    await (db.update(db.messages)..where((t) => t.id.equals(messageId)))
+        .write(MessagesCompanion(metadata: Value(jsonEncode(meta))));
+  }
+
+  Future<void> _applyAssistantAction(
+    String messageId,
+    int actionIndex,
+    AssistantAction action,
+  ) async {
+    final db = ref.read(dbProvider);
+    final controller = ref.read(chatControllerProvider.notifier);
+    final result = await AssistantTools.executeWrite(
+      db,
+      action,
+      onInvalidateMemoryJob: controller.invalidateMemoryJob,
+    );
+    await _saveAssistantActionState(
+      messageId,
+      actionIndex,
+      result.ok ? AssistantActionStatus.applied : AssistantActionStatus.failed,
+      result.message,
+    );
+    if (result.ok && result.affectedCharacterId != null && mounted) {
+      ref.invalidate(characterProvider(result.affectedCharacterId!));
+    }
+  }
+
+  Future<void> _dismissAssistantAction(
+    String messageId,
+    int actionIndex,
+  ) async {
+    await _saveAssistantActionState(
+      messageId,
+      actionIndex,
+      AssistantActionStatus.dismissed,
+      null,
+    );
+  }
 
   /// Imports a detected assistant-produced card/world/worldbook in one tap.
   Future<void> _importAssistantResult(
@@ -438,6 +623,121 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     );
   }
 
+  Future<void> _exportSillyTavernChat() async {
+    try {
+      final db = ref.read(dbProvider);
+      final data = await db.transaction(() async {
+        final session = await db.getSession(widget.sessionId);
+        if (session == null) return null;
+        final character = await db.getCharacter(session.characterId);
+        final messages = await db.getMessages(session.id);
+        return exportSillyTavernChatJsonl(
+          messages,
+          characterName: character?.name ?? 'Character',
+        );
+      });
+      if (data == null || !mounted) return;
+      final saved = await FilePicker.saveFile(
+        fileName: 'sillytavern_chat_${DateTime.now().millisecondsSinceEpoch}.jsonl',
+        mimeType: 'application/jsonl',
+        bytes: utf8.encode(data),
+      );
+      if (saved != null && mounted) {
+        await showSuccessDialog(context, '酒馆聊天文本已保存');
+      }
+    } catch (error) {
+      if (mounted) await showErrorDialog(context, '导出失败：$error');
+    }
+  }
+
+  Future<void> _importSillyTavernChat() async {
+    try {
+      final file = await FilePicker.pickFile(
+        type: FileType.custom,
+        allowedExtensions: ['jsonl'],
+      );
+      if (file == null || !mounted) return;
+      final fileLen = await file.length();
+      if (fileLen != null && fileLen > ChatBundle.maxBytes) {
+        throw AppException('聊天记录文件超过 32 MB 限制');
+      }
+      final text = utf8.decode(await file.readAsBytes());
+      if (!mounted) return;
+      final id = await SessionRepository(ref.read(dbProvider))
+          .importSillyTavernChat(sourceSessionId: widget.sessionId, text: text);
+      if (mounted) context.pushReplacement('/chat/$id');
+    } catch (error) {
+      if (mounted) await showErrorDialog(context, '导入酒馆聊天失败：$error');
+    }
+  }
+
+  Future<void> _chatBundle({required bool importing}) async {
+    try {
+      final db = ref.read(dbProvider);
+      final root = await getApplicationDocumentsDirectory();
+      final service = ChatBundle(db, root);
+      if (importing) {
+        final file = await FilePicker.pickFile(
+          type: FileType.custom, allowedExtensions: ['json'],
+        );
+        if (file == null || !mounted) return;
+        final fileLen = await file.length();
+        if (fileLen != null && fileLen > ChatBundle.maxBytes * 2) {
+          throw AppException('聊天包超过大小限制');
+        }
+        final bytes = await file.readAsBytes();
+        if (!mounted) return;
+        final id = await service.import(widget.sessionId, utf8.decode(bytes));
+        if (mounted) context.pushReplacement('/chat/$id');
+      } else {
+        final data = await service.export(widget.sessionId);
+        if (!mounted) return;
+        final saved = await FilePicker.saveFile(
+          fileName: 'paracosm_chat_${DateTime.now().millisecondsSinceEpoch}.json',
+          mimeType: 'application/json', bytes: utf8.encode(data),
+        );
+        if (saved != null && mounted) {
+          await showSuccessDialog(context, '聊天及附件已保存');
+        }
+      }
+    } catch (error) {
+      if (mounted) await showErrorDialog(context, '聊天包处理失败：$error');
+    }
+  }
+
+  Future<void> _sillyTavernArchive({required bool importing}) async {
+    try {
+      final db = ref.read(dbProvider);
+      final service = SillyTavernChatArchive(db, await getApplicationDocumentsDirectory());
+      if (importing) {
+        final file = await FilePicker.pickFile(type: FileType.custom, allowedExtensions: ['zip']);
+        if (file == null || !mounted) return;
+        final fileLen = await file.length();
+        if (fileLen != null && fileLen > ChatBundle.maxBytes * 2) {
+          throw AppException('压缩包超过大小限制');
+        }
+        final id = await service.import(widget.sessionId, await file.readAsBytes());
+        if (mounted) context.pushReplacement('/chat/$id');
+      } else {
+        final session = await db.getSession(widget.sessionId);
+        if (session == null) return;
+        final character = await db.getCharacter(session.characterId);
+        final bytes = await service.export(widget.sessionId,
+            characterName: character?.name ?? 'Character', userName: await db.getSetting('user_name') ?? 'User');
+        if (!mounted) return;
+        final saved = await FilePicker.saveFile(
+          fileName: 'sillytavern_chat_media_${DateTime.now().millisecondsSinceEpoch}.zip',
+          mimeType: 'application/zip', bytes: Uint8List.fromList(bytes),
+        );
+        if (saved != null && mounted) {
+          await showSuccessDialog(context, '酒馆聊天及资源已保存。用于酒馆时，需解压后导入 chat.jsonl，并将 user 文件夹合入对应用户数据目录。');
+        }
+      }
+    } catch (error) {
+      if (mounted) await showErrorDialog(context, '酒馆资源包处理失败：$error');
+    }
+  }
+
   Future<void> _sessionSettings() async {
     final db = ref.read(dbProvider);
     final session = await db.getSession(widget.sessionId);
@@ -556,7 +856,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final title = character?.name ?? '聊天';
     final hasAlternates = _hasAlternates(character);
     final showToken = ref.watch(tokenDisplayEnabledProvider).value ?? false;
-    final tokenUsage = ref.watch(tokenUsageProvider(widget.sessionId)).value;
+    final tokenUsage =
+        showToken ? ref.watch(tokenUsageProvider(widget.sessionId)).value : null;
     final userInputTokens = estimateTokens(_inputController.text);
     final sessionTokens = ref.watch(sessionTokensProvider(widget.sessionId)).value;
     final chatColors = ref.watch(chatColorsProvider(widget.sessionId));
@@ -620,7 +921,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             ),
           ],
           if (showToken && tokenUsage != null)
-            _tokenChip(context, tokenUsage, userInputTokens, sessionTokens),
+            _tokenChip(
+              context,
+              title,
+              tokenUsage,
+              userInputTokens,
+              sessionTokens,
+            ),
           PopupMenuButton<String>(
             tooltip: '更多',
             onSelected: (value) {
@@ -634,21 +941,54 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 }
               } else if (value == 'settings') {
                 _sessionSettings();
+              } else if (value == 'memory') {
+                showMemoryEditorSheet(context, ref, sessionId: widget.sessionId);
+              } else if (value == 'token_usage') {
+                _openTokenUsage(title, userInputTokens, sessionTokens);
               } else if (value == 'colors') {
                 _chatColors();
               } else if (value == 'export') {
                 _exportSession();
+              } else if (value == 'export_sillytavern') {
+                _exportSillyTavernChat();
+              } else if (value == 'import_sillytavern') {
+                _importSillyTavernChat();
+              } else if (value == 'export_bundle') {
+                _chatBundle(importing: false);
+              } else if (value == 'import_bundle') {
+                _chatBundle(importing: true);
+              } else if (value == 'export_st_archive') {
+                _sillyTavernArchive(importing: false);
+              } else if (value == 'import_st_archive') {
+                _sillyTavernArchive(importing: true);
               } else if (value == 'delete') {
                 _deleteSession();
               }
             },
-            itemBuilder: (context) => const [
-              PopupMenuItem(value: 'detail', child: Text('查看角色详情')),
-              PopupMenuItem(value: 'edit', child: Text('编辑人设')),
-              PopupMenuItem(value: 'settings', child: Text('会话设置')),
-              PopupMenuItem(value: 'colors', child: Text('外观颜色')),
-              PopupMenuItem(value: 'export', child: Text('导出会话')),
-              PopupMenuItem(value: 'delete', child: Text('删除会话')),
+            itemBuilder: (context) => [
+              if (!isAssistantChat) ...const [
+                PopupMenuItem(value: 'detail', child: Text('查看角色详情')),
+                PopupMenuItem(value: 'edit', child: Text('编辑人设')),
+              ],
+              const PopupMenuItem(value: 'settings', child: Text('会话设置')),
+              if (!isAssistantChat)
+                const PopupMenuItem(value: 'memory', child: Text('记忆管理')),
+              const PopupMenuItem(value: 'token_usage', child: Text('Token 用量')),
+              const PopupMenuItem(value: 'colors', child: Text('外观颜色')),
+              const PopupMenuItem(value: 'export', child: Text('导出会话')),
+              const PopupMenuItem(
+                value: 'export_sillytavern',
+                child: Text('导出酒馆聊天文本（JSONL）'),
+              ),
+              const PopupMenuItem(
+                value: 'import_sillytavern',
+                child: Text('导入酒馆聊天到新会话（JSONL）'),
+              ),
+              const PopupMenuItem(value: 'export_bundle', child: Text('导出聊天及附件')),
+              const PopupMenuItem(value: 'import_bundle', child: Text('导入聊天及附件到新会话')),
+              const PopupMenuItem(value: 'export_st_archive', child: Text('导出酒馆聊天及资源（ZIP）')),
+              const PopupMenuItem(value: 'import_st_archive', child: Text('导入酒馆聊天及资源（ZIP）')),
+              const PopupMenuItem(value: 'delete', child: Text('删除会话')),
             ],
           ),
         ],
@@ -656,7 +996,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       body: Column(
         children: [
           Expanded(
-            child: messagesAsync.when(
+            child: Stack(
+              children: [
+                messagesAsync.when(
               loading: () => const Center(child: CircularProgressIndicator()),
               error: (e, _) => Center(child: Text('加载失败：$e')),
               data: (_) => ListView.builder(
@@ -670,7 +1012,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                       sessionId: widget.sessionId,
                       avatarName: character?.name,
                       avatarPath: character?.avatarPath,
-                      onAvatarTap: characterId == null
+                      onAvatarTap: characterId == null || isAssistantChat
                           ? null
                           : () => context.push('/contacts/$characterId'),
                       imagePaths: imagePaths,
@@ -680,9 +1022,26 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                     );
                   }
                   final msg = reversed[showStreaming ? index - 1 : index];
+                  final latestVisible = messages.where((m) => m.visibleToAi).lastOrNull;
+                  final isLatestAssistant = hasUserReply &&
+                      latestVisible != null &&
+                      msg.id == latestVisible.id &&
+                      msg.role == 'assistant' &&
+                      msg.type == null;
+                  final swipeInfo = msg.role == 'assistant'
+                      ? _parseSwipeInfo(msg.metadata)
+                      : null;
                   final importable = isAssistantChat && msg.role == 'assistant'
                       ? detectImportable(msg.content)
                       : null;
+                  final writeActions = isAssistantChat && msg.role == 'assistant'
+                      ? parseAssistantActions(msg.content)
+                          .where((a) => !a.isRead)
+                          .toList()
+                      : const <AssistantAction>[];
+                  final actionStates = writeActions.isEmpty
+                      ? const <String, dynamic>{}
+                      : _parseAssistantActionStates(msg.metadata);
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -694,7 +1053,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         metadata: msg.metadata,
                         avatarName: character?.name,
                         avatarPath: character?.avatarPath,
-                        onAvatarTap: characterId == null
+                        onAvatarTap: characterId == null || isAssistantChat
                             ? null
                             : () => context.push('/contacts/$characterId'),
                         onRecall: () => _recall(msg),
@@ -708,6 +1067,69 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                             ? chatColors.userText
                             : chatColors.assistantText,
                       ),
+                      if (isLatestAssistant || swipeInfo != null)
+                        Padding(
+                          padding: const EdgeInsets.only(left: 48, bottom: 2),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (swipeInfo != null && swipeInfo.swipes.length > 1) ...[
+                                IconButton(
+                                  icon: const Icon(Icons.chevron_left, size: 18),
+                                  visualDensity: VisualDensity.compact,
+                                  tooltip: '上一条候选',
+                                  onPressed: showStreaming || swipeInfo.index <= 0
+                                      ? null
+                                      : () => _selectSwipe(msg.id, swipeInfo.index - 1),
+                                ),
+                                InkWell(
+                                  borderRadius: BorderRadius.circular(6),
+                                  onTap: showStreaming
+                                      ? null
+                                      : () => _showSwipeSheet(msg.id, swipeInfo),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 4,
+                                      vertical: 2,
+                                    ),
+                                    child: Text(
+                                      '${swipeInfo.index + 1}/${swipeInfo.swipes.length}',
+                                      style: Theme.of(context).textTheme.bodySmall,
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.chevron_right, size: 18),
+                                  visualDensity: VisualDensity.compact,
+                                  tooltip: '下一条候选',
+                                  onPressed: showStreaming ||
+                                          swipeInfo.index >= swipeInfo.swipes.length - 1
+                                      ? null
+                                      : () => _selectSwipe(msg.id, swipeInfo.index + 1),
+                                ),
+                              ] else if (swipeInfo != null &&
+                                  swipeInfo.isImported &&
+                                  swipeInfo.swipes.isNotEmpty) ...[
+                                TextButton(
+                                  onPressed: showStreaming
+                                      ? null
+                                      : () => _showSwipeSheet(msg.id, swipeInfo),
+                                  child: const Text('切换候选回复'),
+                                ),
+                              ],
+                              if (isLatestAssistant)
+                                TextButton.icon(
+                                  style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                                  ),
+                                  onPressed: showStreaming ? null : _regenerateLastReply,
+                                  icon: const Icon(Icons.refresh, size: 16),
+                                  label: const Text('重生成'),
+                                ),
+                            ],
+                          ),
+                        ),
                       if (importable != null)
                         _ImportButton(
                           kind: importable.kind,
@@ -723,10 +1145,44 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                   : null,
                           imageCount: _cardImages[msg.id]?.length ?? 0,
                         ),
+                      for (var i = 0; i < writeActions.length; i++)
+                        Builder(builder: (context) {
+                          final rawState = actionStates['$i'];
+                          final stateMap =
+                              rawState is Map ? rawState : const <String, dynamic>{};
+                          final statusName = stateMap['status']?.toString();
+                          final status = AssistantActionStatus.values
+                                  .where((e) => e.name == statusName)
+                                  .firstOrNull ??
+                              AssistantActionStatus.pending;
+                          final statusMsg = stateMap['message']?.toString();
+                          return AssistantActionCard(
+                            action: writeActions[i],
+                            status: status,
+                            statusMessage: statusMsg,
+                            onApply: () => _applyAssistantAction(
+                                msg.id, i, writeActions[i]),
+                            onDismiss: () =>
+                                _dismissAssistantAction(msg.id, i),
+                          );
+                        }),
                     ],
                   );
                 },
               ),
+            ),
+                if (_showScrollToBottom)
+                  Positioned(
+                    right: 14,
+                    bottom: 14,
+                    child: FloatingActionButton.small(
+                      heroTag: 'chat_scroll_bottom_${widget.sessionId}',
+                      tooltip: '回到底部',
+                      onPressed: _scrollToBottom,
+                      child: const Icon(Icons.keyboard_arrow_down),
+                    ),
+                  ),
+              ],
             ),
           ),
           _inputBar(context),
@@ -866,6 +1322,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   Widget _tokenChip(
     BuildContext context,
+    String characterName,
     TokenUsage usage,
     int userInputTokens,
     ({int promptTokens, int completionTokens})? sessionTokens,
@@ -888,8 +1345,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       padding: const EdgeInsets.only(right: 8),
       child: Center(
         child: InkWell(
-          onTap: () =>
-              _showTokenDetail(context, usage, userInputTokens, sessionTokens),
+          onTap: () => showTokenDetailSheet(
+            context,
+            db: ref.read(dbProvider),
+            sessionId: widget.sessionId,
+            characterName: characterName,
+            usage: usage,
+            userInputTokens: userInputTokens,
+            sessionTokens: sessionTokens,
+          ),
           borderRadius: BorderRadius.circular(12),
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
@@ -911,21 +1375,26 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     );
   }
 
-  void _showTokenDetail(
-    BuildContext context,
-    TokenUsage usage,
+  Future<void> _openTokenUsage(
+    String characterName,
     int userInputTokens,
     ({int promptTokens, int completionTokens})? sessionTokens,
-  ) {
-    showModalBottomSheet(
-      context: context,
-      useRootNavigator: false,
-      isScrollControlled: true,
-      builder: (_) => _TokenDetailSheet(
-        usage: usage,
-        userInputTokens: userInputTokens,
-        sessionTokens: sessionTokens,
-      ),
+  ) async {
+    final db = ref.read(dbProvider);
+    final session = await db.getSession(widget.sessionId);
+    if (session == null || !mounted) return;
+    final usage = await ref
+        .read(chatControllerProvider.notifier)
+        .estimateTokenUsage(db, session, _inputController.text);
+    if (!mounted) return;
+    await showTokenDetailSheet(
+      context,
+      db: db,
+      sessionId: widget.sessionId,
+      characterName: characterName,
+      usage: usage,
+      userInputTokens: userInputTokens,
+      sessionTokens: sessionTokens,
     );
   }
 }
@@ -933,82 +1402,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 String _formatK(int tokens) {
   if (tokens >= 1000) return '${(tokens / 1000).toStringAsFixed(1)}K';
   return '$tokens';
-}
-
-class _TokenDetailSheet extends StatelessWidget {
-  const _TokenDetailSheet({
-    required this.usage,
-    required this.userInputTokens,
-    this.sessionTokens,
-  });
-
-  final TokenUsage usage;
-  final int userInputTokens;
-  final ({int promptTokens, int completionTokens})? sessionTokens;
-
-  @override
-  Widget build(BuildContext context) {
-    final total = usage.totalWith(userInputTokens);
-    final available = usage.available;
-    final remaining = (available - total).clamp(0, 1 << 40);
-    final scheme = Theme.of(context).colorScheme;
-
-    Widget row(String label, int tokens) => Padding(
-          padding: const EdgeInsets.symmetric(vertical: 3),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(label),
-              Text(
-                _formatK(tokens),
-                style: TextStyle(color: scheme.onSurfaceVariant),
-              ),
-            ],
-          ),
-        );
-
-    return SafeArea(
-      child: SingleChildScrollView(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text('Token 占用（估算）',
-                  style: Theme.of(context).textTheme.titleMedium),
-              const SizedBox(height: 12),
-              for (final s in usage.sections) row(s.label, s.tokens),
-              row('最近对话', usage.historyTokens),
-              row('用户输入', userInputTokens),
-              const Divider(height: 20),
-              row('输入总计', total),
-              row('输出预留', usage.outputReserve),
-              row('模型上限', usage.contextLimit),
-              row('剩余', remaining),
-              if (sessionTokens != null) ...[
-                const Divider(height: 20),
-                Text('本会话累计消耗',
-                    style: Theme.of(context).textTheme.titleMedium),
-                const SizedBox(height: 4),
-                if (sessionTokens!.promptTokens +
-                        sessionTokens!.completionTokens ==
-                    0)
-                  Text('暂无（当前 provider 未回传 token 用量）',
-                      style: TextStyle(color: scheme.onSurfaceVariant))
-                else ...[
-                  row('Prompt', sessionTokens!.promptTokens),
-                  row('Completion', sessionTokens!.completionTokens),
-                  row('合计',
-                      sessionTokens!.promptTokens + sessionTokens!.completionTokens),
-                ],
-              ],
-            ],
-          ),
-        ),
-      ),
-    );
-  }
 }
 
 class _SessionSettingsResult {
@@ -1330,6 +1723,6 @@ class _ImportButton extends StatelessWidget {
         label: const Text('下载 PNG 卡'),
       ));
     }
-    return Row(mainAxisSize: MainAxisSize.min, children: buttons);
+    return Wrap(spacing: 4, runSpacing: 0, children: buttons);
   }
 }

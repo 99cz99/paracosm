@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:drift/drift.dart' show Value;
 
 import '../db/database.dart';
+import '../world/world_context.dart';
+import 'script_variables.dart';
 
 /// A slash-command definition. Adding a new command = adding one entry below
 /// plus a branch in [executeCommand].
@@ -28,6 +30,22 @@ class SlashCommand {
 const _categoryOrder = ['状态', '记忆', '世界书', '群聊', '系统'];
 
 const allSlashCommands = <SlashCommand>[
+  SlashCommand(
+    name: 'setvar', category: '变量', description: '保存当前会话变量',
+    usage: '/setvar 变量名 内容',
+  ),
+  SlashCommand(
+    name: 'getvar', category: '变量', description: '读取当前会话变量',
+    usage: '/getvar 变量名',
+  ),
+  SlashCommand(
+    name: 'setglobalvar', category: '变量', description: '保存全局变量',
+    usage: '/setglobalvar 变量名 内容',
+  ),
+  SlashCommand(
+    name: 'getglobalvar', category: '变量', description: '读取全局变量',
+    usage: '/getglobalvar 变量名',
+  ),
   SlashCommand(
     name: 'status',
     category: '状态',
@@ -154,7 +172,7 @@ Future<String> _relationCommand(
     return '角色「$name」不存在，当前在场：${character.name}';
   }
 
-  final text = await _relationText(db, character, session.worldId ?? '');
+  final text = await loadCharacterRelationText(db, character, session.worldId ?? '');
   return '【关系】\n${text.isEmpty ? '暂无关系信息' : text}';
 }
 
@@ -209,7 +227,59 @@ Future<String> _loreCommand(AppDatabase db, Session session) async {
     buffer.writeln('【世界世界书】');
     buffer.writeln(worldBookNames.map((n) => '· $n').join('\n'));
   }
+
+  final allMessages = await db.getMessages(session.id);
+  final visibleText = <String>[
+    for (final m in allMessages)
+      if (m.visibleToAi && (m.type == null || m.type == 'text')) m.content,
+  ];
+  final recent = visibleText.length <= 6
+      ? visibleText
+      : visibleText.sublist(visibleText.length - 6);
+  final recentContext = recent.join('\n');
+  final worldCtx = await WorldContextBuilder(db).build(
+    worldIds: [worldId],
+    worldbookIds: charBoundIds,
+  );
+  final charDiag = WorldbookMatcher.diagnose(
+    character.worldbookJson,
+    recentContext,
+    depth: allMessages.length,
+    recentMessages: visibleText,
+    bookName: '内置世界书',
+  );
+  final libDiag = worldCtx.diagnoseEntries(
+    recentContext,
+    depth: allMessages.length,
+    recentMessages: visibleText,
+  );
+  _appendHitSummary(
+    buffer,
+    [...charDiag.hits, ...libDiag.hits],
+    charDiag.truncatedCount + libDiag.truncatedCount,
+  );
   return buffer.toString().trimRight();
+}
+
+void _appendHitSummary(
+  StringBuffer buffer,
+  List<WorldbookHit> hits,
+  int truncatedCount,
+) {
+  if (buffer.isNotEmpty) buffer.writeln();
+  if (hits.isEmpty) {
+    buffer.writeln('【当前命中】\n暂无命中条目');
+    return;
+  }
+  final totalTokens = hits.fold(0, (s, h) => s + h.tokens);
+  final note = truncatedCount > 0 ? '，预算截断 $truncatedCount 条' : '';
+  buffer.writeln('【当前命中（${hits.length} 条 · 约 $totalTokens tokens$note）】');
+  for (final h in hits) {
+    final prefix = (h.bookName != null && h.bookName!.isNotEmpty)
+        ? '[${h.bookName}] '
+        : '';
+    buffer.writeln('· $prefix${h.name}（${h.reasonLabel} · ${h.tokens}t）');
+  }
 }
 
 /// Reads a worldbook JSON's `name`, falling back when absent.
@@ -235,8 +305,8 @@ Set<String> _parseWorldbookIds(String raw) {
   return const {};
 }
 
-/// Executes a slash command in a GROUP chat. Supports /mode and /help; other
-/// commands are single-chat only for now.
+/// Executes a slash command in a GROUP chat. Supports /status, /summary,
+/// /relation, /lore, /mode, /help, and script variable commands.
 Future<String> executeGroupCommand(
   AppDatabase db,
   Group group,
@@ -244,11 +314,16 @@ Future<String> executeGroupCommand(
 ) async {
   final trimmed = input.trim();
   final body = trimmed.startsWith('/') ? trimmed.substring(1) : trimmed;
-  final parts = body.split(RegExp(r'\s+'));
-  final name = parts.first;
-  final arg = parts.length > 1 ? parts.sublist(1).join(' ') : null;
+  final match = RegExp(r'^(\S+)(?:\s+([\s\S]*))?$').firstMatch(body);
+  final name = match?.group(1) ?? '';
+  final arg = match?.group(2);
 
   switch (name) {
+    case 'setvar':
+    case 'getvar':
+    case 'setglobalvar':
+    case 'getglobalvar':
+      return _variableCommand(db, 'group:${group.id}', name, arg);
     case 'help':
       return helpText(arg);
     case 'status':
@@ -298,7 +373,7 @@ Future<String> _groupRelationCommand(
 
   final blocks = <String>[];
   for (final m in filtered) {
-    final text = await _relationText(db, m.character, worldId);
+    final text = await loadCharacterRelationText(db, m.character, worldId);
     if (text.isEmpty) continue;
     blocks.add('【${m.character.name}】\n$text');
   }
@@ -322,8 +397,15 @@ Future<String> _groupLoreCommand(AppDatabase db, Group group) async {
   }
 
   final worldBookNames = <String>[];
-  final worldBoundIds = await db.getWorldWorldbookIds(group.worldId ?? '');
-  for (final b in await db.getWorldbooksByIds(worldBoundIds.toSet())) {
+  final worldIds = await db.getGroupWorldIds(group.id);
+  if (worldIds.isEmpty && (group.worldId?.isNotEmpty ?? false)) {
+    worldIds.add(group.worldId!);
+  }
+  final worldBoundIds = <String>{};
+  for (final wid in worldIds) {
+    worldBoundIds.addAll(await db.getWorldWorldbookIds(wid));
+  }
+  for (final b in await db.getWorldbooksByIds(worldBoundIds)) {
     worldBookNames.add(b.name);
   }
 
@@ -339,6 +421,25 @@ Future<String> _groupLoreCommand(AppDatabase db, Group group) async {
     buffer.writeln('【世界世界书】');
     buffer.writeln(worldBookNames.map((n) => '· $n').join('\n'));
   }
+
+  final allMessages = await db.getGroupMessages(group.id);
+  final visibleText = <String>[
+    for (final m in allMessages)
+      if (m.visibleToAi && (m.type == null || m.type == 'text')) m.content,
+  ];
+  final recent = visibleText.length <= 6
+      ? visibleText
+      : visibleText.sublist(visibleText.length - 6);
+  final worldCtx = await WorldContextBuilder(db).build(
+    worldIds: worldIds,
+    worldbookIds: groupBoundIds.toSet(),
+  );
+  final diag = worldCtx.diagnoseEntries(
+    recent.join('\n'),
+    depth: allMessages.length,
+    recentMessages: visibleText,
+  );
+  _appendHitSummary(buffer, diag.hits, diag.truncatedCount);
   return buffer.toString().trimRight();
 }
 
@@ -362,7 +463,7 @@ Future<String> _modeCommand(AppDatabase db, Group group, String? arg) async {
 
 /// Reads and formats the relation: plain relation for regular characters,
 /// skill-growth affinity for skill characters. Returns '' when empty.
-Future<String> _relationText(
+Future<String> loadCharacterRelationText(
   AppDatabase db,
   Character character,
   String worldId,
@@ -405,11 +506,17 @@ Future<String> executeCommand(
 ) async {
   final trimmed = input.trim();
   final body = trimmed.startsWith('/') ? trimmed.substring(1) : trimmed;
-  final parts = body.split(RegExp(r'\s+'));
-  final name = parts.first;
-  final arg = parts.length > 1 ? parts.sublist(1).join(' ') : null;
+  final match = RegExp(r'^(\S+)(?:\s+([\s\S]*))?$').firstMatch(body);
+  final name = match?.group(1) ?? '';
+  final arg = match?.group(2);
 
   switch (name) {
+    case 'setvar':
+    case 'getvar':
+    case 'setglobalvar':
+    case 'getglobalvar':
+      return _variableCommand(db, session.id, name, arg);
+
     case 'help':
       return helpText(arg);
     case 'status':
@@ -425,6 +532,19 @@ Future<String> executeCommand(
     default:
       return '未知指令：/$name\n输入 /help 查看所有可用指令。';
   }
+}
+
+Future<String> _variableCommand(AppDatabase db, String scope, String name, String? arg) async {
+  final match = RegExp(r'^(\S+)(?:\s+([\s\S]*))?$').firstMatch(arg ?? '');
+  if (match == null) return '请提供变量名';
+  final store = ScriptVariables(db, scope);
+  final global = name.contains('global');
+  if (name.startsWith('set')) {
+    if (match.group(2) == null) return '请提供变量内容';
+    await store.set(match.group(1)!, match.group(2)!, global: global);
+    return '变量已保存';
+  }
+  return await store.get(match.group(1)!, global: global) ?? '';
 }
 
 /// Same rule as `MemoryService.hasSkillGrowth` (kept inline to avoid a
@@ -471,6 +591,7 @@ const _stateLabels = {
 
 /// Chinese labels for relation + affinity (skill growth) keys.
 const _relationLabels = {
+  'stage': '阶段',
   'affection': '好感',
   'trust': '信任',
   'intimacy': '亲密',

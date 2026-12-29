@@ -370,43 +370,51 @@ class CharacterDetailScreen extends ConsumerWidget {
     AdaptationWithWorld a,
   ) async {
     final controller = TextEditingController(text: _persona(a.adaptation.adaptationJson));
-    final ok = await showDialog<bool>(
-      context: context,
-      useRootNavigator: false,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('编辑适配：${a.worldName ?? '默认'}'),
-        content: TextField(
-          controller: controller,
-          maxLines: 6,
-          decoration: const InputDecoration(hintText: '该世界下角色的语气/人设/关系设定'),
+    final title = a.adaptation.worldId.isEmpty
+        ? '默认'
+        : (a.worldName ?? '已删除的世界');
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        useRootNavigator: false,
+        builder: (dialogContext) => AlertDialog(
+          title: Text('编辑适配：$title'),
+          content: TextField(
+            controller: controller,
+            maxLines: 6,
+            decoration: const InputDecoration(hintText: '该世界下角色的语气/人设/关系设定'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('保存'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
+      );
+      if (ok != true || !context.mounted) return;
 
-    await ref.read(dbProvider).upsertAdaptation(CharacterAdaptationsCompanion.insert(
-      id: a.adaptation.id,
-      characterId: characterId,
-      worldId: Value(a.adaptation.worldId),
-      adaptationJson: jsonEncode({'persona': controller.text.trim()}),
-      createdAt: a.adaptation.createdAt,
-      updatedAt: DateTime.now().millisecondsSinceEpoch,
-    ));
-    if (context.mounted) await showSuccessDialog(context, '已保存');
+      await ref.read(dbProvider).upsertAdaptation(CharacterAdaptationsCompanion.insert(
+        id: a.adaptation.id,
+        characterId: characterId,
+        worldId: Value(a.adaptation.worldId),
+        adaptationJson: jsonEncode({'persona': controller.text.trim()}),
+        createdAt: a.adaptation.createdAt,
+        updatedAt: DateTime.now().millisecondsSinceEpoch,
+      ));
+      if (context.mounted) await showSuccessDialog(context, '已保存');
+    } finally {
+      controller.dispose();
+    }
   }
 
   Future<void> _bindWorld(BuildContext context, WidgetRef ref) async {
-    final worlds = await ref.read(dbProvider).watchWorlds().first;
+    final db = ref.read(dbProvider);
+    final worlds = await db.watchWorlds().first;
     if (!context.mounted) return;
     if (worlds.isEmpty) {
       await showErrorDialog(context, '请先在「异世界」创建世界');
@@ -415,7 +423,8 @@ class CharacterDetailScreen extends ConsumerWidget {
 
     // Exclude worlds this character is already bound to, so re-binding can't
     // reset an existing adaptation's persona back to an empty one.
-    final adaptations = ref.read(adaptationsProvider(characterId)).value ?? [];
+    final adaptations = await db.watchAdaptationsFor(characterId).first;
+    if (!context.mounted) return;
     final boundIds = {
       for (final a in adaptations)
         if (a.adaptation.worldId.isNotEmpty) a.adaptation.worldId,
@@ -631,10 +640,11 @@ class CharacterDetailScreen extends ConsumerWidget {
   }
 
   Future<void> _startChat(BuildContext context, WidgetRef ref) async {
+    final db = ref.read(dbProvider);
     // Only offer worlds this character is actually bound to (via a world
     // adaptation); otherwise start in the default (no-world) context directly.
-    final adaptations =
-        ref.read(adaptationsProvider(characterId)).value ?? const [];
+    final adaptations = await db.watchAdaptationsFor(characterId).first;
+    if (!context.mounted) return;
     final bound = adaptations
         .where((a) => a.adaptation.worldId.isNotEmpty)
         .toList();
@@ -671,7 +681,6 @@ class CharacterDetailScreen extends ConsumerWidget {
       selectedWorldId = choice.worldId;
     }
 
-    final db = ref.read(dbProvider);
     final character = await db.getCharacter(characterId);
 
     // Session-level worldbook selection (overrides character binding).
@@ -944,24 +953,34 @@ class CharacterDetailScreen extends ConsumerWidget {
       return;
     }
 
+    BuildContext? loadingDialogContext;
     if (context.mounted) {
       showDialog<void>(
         context: context,
         barrierDismissible: false,
         useRootNavigator: false,
-        builder: (_) => const Center(child: CircularProgressIndicator()),
+        builder: (dialogContext) {
+          loadingDialogContext = dialogContext;
+          return const Center(child: CircularProgressIndicator());
+        },
       );
+    }
+
+    void closeLoading() {
+      final dc = loadingDialogContext;
+      loadingDialogContext = null;
+      if (dc != null && dc.mounted) Navigator.of(dc).pop();
     }
 
     final Map<String, String> translated;
     try {
       translated = await translateKeys(buildLlmProvider(config), allKeys);
     } catch (e) {
-      if (context.mounted) Navigator.of(context).pop();
+      closeLoading();
       if (context.mounted) await showErrorDialog(context, '翻译失败：$e');
       return;
     }
-    if (context.mounted) Navigator.of(context).pop();
+    closeLoading();
     if (translated.isEmpty) {
       if (context.mounted) {
         await showErrorDialog(context, '翻译失败，请检查 API Provider 或重试');
@@ -984,10 +1003,13 @@ class CharacterDetailScreen extends ConsumerWidget {
     }
 
     await ref.read(dbProvider).updateCharacter(
-          c.id,
-          CharactersCompanion(worldbookJson: Value(jsonEncode(worldbook))),
-        );
-    if (context.mounted) await showSuccessDialog(context, '已翻译世界书关键词');
+      c.id,
+      CharactersCompanion(worldbookJson: Value(jsonEncode(worldbook))),
+    );
+    if (context.mounted) {
+      ref.invalidate(characterProvider(c.id));
+      await showSuccessDialog(context, '已翻译世界书关键词');
+    }
   }
 
   Future<void> _export(BuildContext context, WidgetRef ref) async {
@@ -1174,21 +1196,28 @@ class _WorldbookTestTriggerState extends State<_WorldbookTestTrigger> {
     final text = _controller.text.trim();
     if (text.isEmpty) return;
     final hits = <String>[];
+    var totalTokens = 0;
+    var truncated = 0;
     for (final b in widget.books) {
       if (b.bookJson == null) continue;
-      for (final e in WorldbookMatcher.matchedEntries(b.bookJson, text)) {
-        final comment = (e['comment'] ?? '').toString().trim();
-        final keys = e['keys'] is List
-            ? (e['keys'] as List).map((k) => k.toString()).join(' / ')
-            : '';
-        final label = comment.isNotEmpty
-            ? comment
-            : (keys.isNotEmpty ? keys : '条目');
-        hits.add(widget.books.length > 1 ? '【${b.name}】$label' : label);
+      final diag = WorldbookMatcher.diagnose(
+        b.bookJson,
+        text,
+        applyBudget: true,
+        bookName: b.name,
+      );
+      truncated += diag.truncatedCount;
+      for (final h in diag.hits) {
+        totalTokens += h.tokens;
+        final prefix = widget.books.length > 1 ? '【${b.name}】' : '';
+        hits.add('· $prefix${h.name}（${h.reasonLabel} · ${h.tokens}t）');
       }
     }
+    final budgetNote = truncated > 0 ? '，预算截断 $truncated 条' : '';
     setState(() {
-      _result = hits.isEmpty ? '未命中任何条目' : '命中：\n${hits.join('\n')}';
+      _result = hits.isEmpty
+          ? '未命中任何条目'
+          : '命中 ${hits.length} 条（约 $totalTokens tokens$budgetNote）：\n${hits.join('\n')}';
     });
   }
 

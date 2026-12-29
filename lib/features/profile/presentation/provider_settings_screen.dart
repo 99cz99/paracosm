@@ -61,7 +61,7 @@ class ProviderSettingsScreen extends ConsumerWidget {
                     ),
                   ],
                 ),
-                onTap: () => _selectProvider(ref, c),
+                onTap: () => ref.read(dbProvider).setDefaultProvider(c.id),
                 onLongPress: () => _showMenu(context, ref, c),
               );
             },
@@ -77,9 +77,11 @@ class ProviderSettingsScreen extends ConsumerWidget {
     ProviderConfig? existing,
   }) async {
     String? existingKey;
-    if (existing != null) {
-      existingKey =
-          await ref.read(secureKeyStoreProvider).read(SecureKeyStore.keyForProvider(existing.id)) ?? '';
+    final previousKey = existing == null
+        ? null
+        : SecureKeyStore.boundProviderKey(existing.id, existing.apiKeyRef);
+    if (previousKey != null) {
+      existingKey = await ref.read(secureKeyStoreProvider).read(previousKey);
     }
 
     if (!context.mounted) return;
@@ -88,56 +90,68 @@ class ProviderSettingsScreen extends ConsumerWidget {
       useRootNavigator: false,
       builder: (_) => _ProviderFormDialog(existing: existing, existingKey: existingKey),
     );
-    if (result == null) return;
+    if (result == null || !context.mounted) return;
 
     final db = ref.read(dbProvider);
     final store = ref.read(secureKeyStoreProvider);
     final now = DateTime.now().millisecondsSinceEpoch;
+    final id = existing?.id ?? const Uuid().v4();
+    final keyRef = SecureKeyStore.keyForProvider(
+      id,
+      revision: existing == null ? null : const Uuid().v4(),
+    );
+    try {
+      await store.write(keyRef, result.apiKey);
+      if (existing == null) {
+        await db.insertProviderConfig(ProviderConfigsCompanion.insert(
+          id: id,
+          name: result.name,
+          type: result.type.name,
+          baseUrl: result.baseUrl,
+          model: result.model,
+          apiKeyRef: Value(keyRef),
+          isDefault: Value(result.isDefault),
+          memoryModel: Value(result.memoryModel),
+          embeddingModel: Value(result.embeddingModel),
+          contextWindowLimit: Value(result.contextWindowLimit),
+          createdAt: now,
+          updatedAt: now,
+        ));
+      } else {
+        await db.updateProviderConfig(existing.id, ProviderConfigsCompanion(
+          name: Value(result.name),
+          type: Value(result.type.name),
+          baseUrl: Value(result.baseUrl),
+          model: Value(result.model),
+          apiKeyRef: Value(keyRef),
+          isDefault: result.isDefault == existing.isDefault
+              ? const Value.absent()
+              : Value(result.isDefault),
+          memoryModel: Value(result.memoryModel),
+          embeddingModel: Value(result.embeddingModel),
+          contextWindowLimit: Value(result.contextWindowLimit),
+          updatedAt: Value(now),
+        ));
+      }
+    } catch (e) {
+      try {
+        await store.delete(keyRef);
+      } catch (_) {
+        // Keep the save error if secure-storage cleanup fails.
+      }
+      if (context.mounted) await showErrorDialog(context, '保存配置失败：$e');
+      return;
+    }
 
-    if (existing == null) {
-      final id = const Uuid().v4();
-      await db.insertProviderConfig(ProviderConfigsCompanion.insert(
-        id: id,
-        name: result.name,
-        type: result.type.name,
-        baseUrl: result.baseUrl,
-        model: result.model,
-        apiKeyRef: Value(SecureKeyStore.keyForProvider(id)),
-        isDefault: Value(result.isDefault),
-        memoryModel: Value(result.memoryModel),
-        contextWindowLimit: Value(result.contextWindowLimit),
-        createdAt: now,
-        updatedAt: now,
-      ));
-      await store.write(SecureKeyStore.keyForProvider(id), result.apiKey);
-      if (result.isDefault) await _clearOtherDefaults(db, id);
-    } else {
-      await db.updateProviderConfig(existing.id, ProviderConfigsCompanion(
-        name: Value(result.name),
-        type: Value(result.type.name),
-        baseUrl: Value(result.baseUrl),
-        model: Value(result.model),
-        isDefault: Value(result.isDefault),
-        memoryModel: Value(result.memoryModel),
-        contextWindowLimit: Value(result.contextWindowLimit),
-        updatedAt: Value(now),
-      ));
-      await store.write(SecureKeyStore.keyForProvider(existing.id), result.apiKey);
-      if (result.isDefault) await _clearOtherDefaults(db, existing.id);
+    if (previousKey != null) {
+      try {
+        await store.delete(previousKey);
+      } catch (_) {
+        // The previous reference is no longer used by the saved config.
+      }
     }
 
     if (context.mounted) await showSuccessDialog(context, '已保存');
-  }
-
-  /// 点一下即切换当前使用的 API（不再走「设为默认」）。
-  Future<void> _selectProvider(WidgetRef ref, ProviderConfig c) async {
-    if (c.isDefault) return; // 已经是当前使用
-    final db = ref.read(dbProvider);
-    await _clearOtherDefaults(db, c.id);
-    await db.updateProviderConfig(
-      c.id,
-      const ProviderConfigsCompanion(isDefault: Value(true)),
-    );
   }
 
   Future<void> _showMenu(
@@ -174,16 +188,8 @@ class ProviderSettingsScreen extends ConsumerWidget {
       final ok = await showConfirmDialog(context, title: '删除配置', message: '确定删除「${c.name}」？');
       if (!ok) return;
       await db.deleteProviderConfig(c.id);
-      await ref.read(secureKeyStoreProvider).delete(SecureKeyStore.keyForProvider(c.id));
-    }
-  }
-
-  Future<void> _clearOtherDefaults(AppDatabase db, String keepId) async {
-    final rows = await db.watchProviderConfigs().first;
-    for (final row in rows) {
-      if (row.id != keepId && row.isDefault) {
-        await db.updateProviderConfig(row.id, const ProviderConfigsCompanion(isDefault: Value(false)));
-      }
+      final keyRef = SecureKeyStore.boundProviderKey(c.id, c.apiKeyRef);
+      if (keyRef != null) await ref.read(secureKeyStoreProvider).delete(keyRef);
     }
   }
 }
@@ -197,6 +203,7 @@ class _ProviderFormResult {
     required this.apiKey,
     required this.isDefault,
     this.memoryModel,
+    this.embeddingModel,
     this.contextWindowLimit,
   });
 
@@ -207,8 +214,70 @@ class _ProviderFormResult {
   final String apiKey;
   final bool isDefault;
   final String? memoryModel;
+  final String? embeddingModel;
   final int? contextWindowLimit;
 }
+
+class _ProviderTemplate {
+  const _ProviderTemplate({
+    required this.label,
+    required this.type,
+    required this.baseUrl,
+    required this.model,
+    required this.contextWindowLimit,
+  });
+
+  final String label;
+  final ProviderType type;
+  final String baseUrl;
+  final String model;
+  final int contextWindowLimit;
+}
+
+const _providerTemplates = <_ProviderTemplate>[
+  _ProviderTemplate(
+    label: 'DeepSeek',
+    type: ProviderType.openaiCompatible,
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+    contextWindowLimit: 64000,
+  ),
+  _ProviderTemplate(
+    label: 'OpenAI',
+    type: ProviderType.openaiCompatible,
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4o-mini',
+    contextWindowLimit: 128000,
+  ),
+  _ProviderTemplate(
+    label: 'Anthropic',
+    type: ProviderType.anthropic,
+    baseUrl: 'https://api.anthropic.com',
+    model: 'claude-sonnet-4-20250514',
+    contextWindowLimit: 200000,
+  ),
+  _ProviderTemplate(
+    label: 'OpenRouter',
+    type: ProviderType.openaiCompatible,
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'deepseek/deepseek-chat-v3-0324',
+    contextWindowLimit: 128000,
+  ),
+  _ProviderTemplate(
+    label: 'Gemini',
+    type: ProviderType.openaiCompatible,
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    model: 'gemini-2.5-flash',
+    contextWindowLimit: 1000000,
+  ),
+  _ProviderTemplate(
+    label: '硅基流动',
+    type: ProviderType.openaiCompatible,
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    model: 'deepseek-ai/DeepSeek-V3',
+    contextWindowLimit: 64000,
+  ),
+];
 
 class _ProviderFormDialog extends StatefulWidget {
   const _ProviderFormDialog({this.existing, this.existingKey});
@@ -225,6 +294,7 @@ class _ProviderFormDialogState extends State<_ProviderFormDialog> {
   late final TextEditingController _baseUrl = TextEditingController(text: widget.existing?.baseUrl ?? '');
   late final TextEditingController _model = TextEditingController(text: widget.existing?.model ?? '');
   late final TextEditingController _memoryModel = TextEditingController(text: widget.existing?.memoryModel ?? '');
+  late final _embeddingModel = TextEditingController(text: widget.existing?.embeddingModel ?? '');
   late final TextEditingController _contextWindowLimit = TextEditingController(text: widget.existing?.contextWindowLimit?.toString() ?? '');
   late final TextEditingController _apiKey = TextEditingController(text: widget.existingKey ?? '');
   late ProviderType _type = widget.existing?.type == 'anthropic' ? ProviderType.anthropic : ProviderType.openaiCompatible;
@@ -237,6 +307,7 @@ class _ProviderFormDialogState extends State<_ProviderFormDialog> {
     _baseUrl.dispose();
     _model.dispose();
     _memoryModel.dispose();
+    _embeddingModel.dispose();
     _contextWindowLimit.dispose();
     _apiKey.dispose();
     super.dispose();
@@ -282,8 +353,22 @@ class _ProviderFormDialogState extends State<_ProviderFormDialog> {
       apiKey: _apiKey.text.trim(),
       isDefault: _isDefault,
       memoryModel: _memoryModel.text.trim().isEmpty ? null : _memoryModel.text.trim(),
+      embeddingModel: _type == ProviderType.openaiCompatible &&
+              _embeddingModel.text.trim().isNotEmpty
+          ? _embeddingModel.text.trim()
+          : null,
       contextWindowLimit: int.tryParse(_contextWindowLimit.text.trim()),
     ));
+  }
+
+  void _applyTemplate(_ProviderTemplate t) {
+    setState(() {
+      _type = t.type;
+      _name.text = t.label;
+      _baseUrl.text = t.baseUrl;
+      _model.text = t.model;
+      _contextWindowLimit.text = t.contextWindowLimit.toString();
+    });
   }
 
   @override
@@ -293,7 +378,28 @@ class _ProviderFormDialogState extends State<_ProviderFormDialog> {
       content: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            Text(
+              '一键填入常用服务商（只需再填 API Key）',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final t in _providerTemplates)
+                  ActionChip(
+                    label: Text(t.label),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => _applyTemplate(t),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 10),
             DropdownButtonFormField<ProviderType>(
               initialValue: _type,
               decoration: const InputDecoration(labelText: '类型'),
@@ -314,6 +420,15 @@ class _ProviderFormDialogState extends State<_ProviderFormDialog> {
               controller: _memoryModel,
               decoration: const InputDecoration(labelText: '记忆模型（可选，用于状态/摘要抽取）'),
             ),
+            if (_type == ProviderType.openaiCompatible) ...[
+              const SizedBox(height: 8),
+              TextField(
+                controller: _embeddingModel,
+                decoration: const InputDecoration(
+                  labelText: 'Embedding 模型（可选，用于语义记忆召回）',
+                ),
+              ),
+            ],
             const SizedBox(height: 8),
             TextField(
               controller: _contextWindowLimit,
@@ -334,6 +449,7 @@ class _ProviderFormDialogState extends State<_ProviderFormDialog> {
               value: _isDefault,
               onChanged: (v) => setState(() => _isDefault = v ?? false),
               title: const Text('设为默认'),
+              subtitle: const Text('只有一个配置时自动使用它'),
               contentPadding: EdgeInsets.zero,
               controlAffinity: ListTileControlAffinity.leading,
             ),

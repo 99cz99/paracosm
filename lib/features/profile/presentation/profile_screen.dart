@@ -1,12 +1,10 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:package_info_plus/package_info_plus.dart';
-import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -56,7 +54,7 @@ class ProfileScreen extends ConsumerWidget {
           SwitchListTile(
             secondary: const Icon(Icons.hub_outlined),
             title: const Text('语义记忆召回'),
-            subtitle: const Text('向量检索相关历史内容注入上下文（需配置 embedding 模型）'),
+            subtitle: const Text('使用会话所选服务的 Embedding 模型检索旧消息'),
             value: ref.watch(vectorRecallEnabledProvider).value ?? false,
             onChanged: (v) => ref
                 .read(dbProvider)
@@ -70,6 +68,13 @@ class ProfileScreen extends ConsumerWidget {
             onChanged: (v) => ref
                 .read(dbProvider)
                 .setSetting('token_display_enabled', v.toString()),
+          ),
+          ListTile(
+            leading: const Icon(Icons.show_chart_rounded),
+            title: const Text('Token 用量统计'),
+            subtitle: const Text('按时间趋势、角色与模型查看消耗分布'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => context.push('/profile/token-stats'),
           ),
           ListTile(
             leading: const Icon(Icons.palette_outlined),
@@ -149,17 +154,17 @@ class ProfileScreen extends ConsumerWidget {
 
   Future<void> _backup(BuildContext context, WidgetRef ref) async {
     try {
-      final json = await BackupService(ref.read(dbProvider)).exportAll();
+      final db = ref.read(dbProvider);
       final dir = await getApplicationDocumentsDirectory();
-      final backupDir = Directory(p.join(dir.path, 'backups'));
-      await backupDir.create(recursive: true);
-      final file = File(p.join(
-        backupDir.path,
-        'backup_${DateTime.now().millisecondsSinceEpoch}.json',
-      ));
-      await file.writeAsString(json);
-      if (context.mounted) {
-        await showSuccessDialog(context, '已备份到：\n${file.path}');
+      final json = await BackupService(db, mediaRoot: dir).exportAll();
+      if (!context.mounted) return;
+      final saved = await FilePicker.saveFile(
+        fileName: 'paracosm_backup_${DateTime.now().millisecondsSinceEpoch}.json',
+        mimeType: 'application/json',
+        bytes: utf8.encode(json),
+      );
+      if (saved != null && context.mounted) {
+        await showSuccessDialog(context, '备份已保存');
       }
     } catch (e) {
       if (context.mounted) await showErrorDialog(context, '备份失败：$e');
@@ -167,25 +172,28 @@ class ProfileScreen extends ConsumerWidget {
   }
 
   Future<void> _restore(BuildContext context, WidgetRef ref) async {
-    final files = await FilePicker.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['json'],
-    );
-    if (files.isEmpty) return;
-    final bytes = await files.first.readAsBytes();
-    final json = utf8.decode(bytes);
-
-    if (!context.mounted) return;
-    final ok = await showConfirmDialog(
-      context,
-      title: '恢复数据',
-      message: '恢复将覆盖当前全部数据，确定继续？',
-      confirmLabel: '恢复',
-    );
-    if (!ok) return;
-
     try {
-      await BackupService(ref.read(dbProvider)).importAll(json);
+      final file = await FilePicker.pickFile(
+        type: FileType.custom,
+        allowedExtensions: ['json'],
+      );
+      if (file == null) return;
+      final bytes = await file.readAsBytes();
+      final json = utf8.decode(bytes);
+      BackupService.validate(json);
+
+      if (!context.mounted) return;
+      final ok = await showConfirmDialog(
+        context,
+        title: '恢复数据',
+        message: '恢复将覆盖当前全部数据，确定继续？',
+        confirmLabel: '恢复',
+      );
+      if (!ok || !context.mounted) return;
+
+      final db = ref.read(dbProvider);
+      final dir = await getApplicationDocumentsDirectory();
+      await BackupService(db, mediaRoot: dir).importAll(json);
       if (context.mounted) await showSuccessDialog(context, '已恢复');
     } catch (e) {
       if (context.mounted) {

@@ -6,6 +6,46 @@ import 'package:paracosm/core/import/imported_character.dart';
 import 'package:paracosm/features/contacts/data/character_repository.dart';
 
 void main() {
+  test('import protects assistants and preserves ambiguous user characters', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repo = CharacterRepository(db);
+    await db.insertCharacter(CharactersCompanion.insert(
+      id: 'assistant', name: '同名', sourceType: 'assistant',
+      builtInKey: const Value('writer'), corePersonaJson: '{"description":"内置"}',
+      createdAt: 1, updatedAt: 1,
+    ));
+    final first = await repo.importCharacter(ImportedCharacter(
+      name: '同名', core: {'description': '第一次导入'}, adaptation: {},
+    ));
+    expect(first, isNot('assistant'));
+    expect((await db.getCharacter('assistant'))!.corePersonaJson, contains('内置'));
+
+    final manual = await repo.createCharacter(name: '同名', core: {});
+    final next = await repo.importCharacter(ImportedCharacter(
+      name: '同名', core: {'description': '新卡'}, adaptation: {},
+    ));
+    expect(next, isNot(anyOf(first, manual, 'assistant')));
+    expect((await db.getCharacter(first))!.corePersonaJson, contains('第一次导入'));
+    expect((await db.getCharacter(manual))!.corePersonaJson, '{}');
+  });
+
+  test('concurrent imports of one unambiguous name reuse the same row', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repo = CharacterRepository(db);
+    final first = repo.importCharacter(ImportedCharacter(
+      name: '新角色', core: {'description': '第一次'}, adaptation: {},
+    ));
+    final second = repo.importCharacter(ImportedCharacter(
+      name: '新角色', core: {'description': '第二次'}, adaptation: {},
+    ));
+    final ids = await Future.wait([first, second]);
+    expect(ids.toSet(), hasLength(1));
+    expect((await db.getCharacter(ids.first))!.corePersonaJson,
+        contains('第二次'));
+  });
+
   test('createCharacter inserts a manual character + default adaptation',
       () async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());

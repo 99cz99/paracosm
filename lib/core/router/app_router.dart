@@ -16,6 +16,7 @@ import '../../features/home/presentation/home_shell.dart';
 import '../../features/profile/presentation/preset_settings_screen.dart';
 import '../../features/profile/presentation/profile_screen.dart';
 import '../../features/profile/presentation/system_prompt_preset_screen.dart';
+import '../../features/profile/presentation/token_stats_screen.dart';
 import '../../features/profile/presentation/provider_settings_screen.dart';
 import '../../features/search/presentation/search_screen.dart';
 import '../../features/spec/presentation/doc_screen.dart';
@@ -190,6 +191,10 @@ final appRouter = GoRouter(
               GoRoute(
                 path: 'sysprompts',
                 builder: (context, state) => const SystemPromptPresetScreen(),
+              ),
+              GoRoute(
+                path: 'token-stats',
+                builder: (context, state) => const TokenStatsScreen(),
               ),
               GoRoute(
                 path: 'assistants',

@@ -85,6 +85,7 @@ class SystemPromptPresetScreen extends ConsumerWidget {
     WidgetRef ref, {
     SystemPromptPreset? existing,
   }) async {
+    final db = ref.read(dbProvider);
     final result = await showDialog<_PresetFormResult>(
       context: context,
       useRootNavigator: false,
@@ -92,7 +93,6 @@ class SystemPromptPresetScreen extends ConsumerWidget {
     );
     if (result == null) return;
 
-    final db = ref.read(dbProvider);
     final now = DateTime.now().millisecondsSinceEpoch;
     if (existing == null) {
       await db.insertSystemPromptPreset(SystemPromptPresetsCompanion.insert(
@@ -160,6 +160,7 @@ class SystemPromptPresetScreen extends ConsumerWidget {
   }
 
   Future<void> _import(BuildContext context, WidgetRef ref) async {
+    final db = ref.read(dbProvider);
     final mode = await showModalBottomSheet<_ImportMode>(
       context: context,
       useRootNavigator: false,
@@ -196,7 +197,14 @@ class SystemPromptPresetScreen extends ConsumerWidget {
       );
       if (files.isEmpty) return;
       final file = files.first;
-      raw = utf8.decode(await file.readAsBytes());
+      try {
+        raw = utf8.decode(await file.readAsBytes());
+      } catch (e) {
+        if (context.mounted) {
+          await showErrorDialog(context, '读取文件失败：$e');
+        }
+        return;
+      }
       final name = file.name;
       final dot = name.lastIndexOf('.');
       fallbackName = dot > 0 ? name.substring(0, dot) : name;
@@ -209,34 +217,73 @@ class SystemPromptPresetScreen extends ConsumerWidget {
       }
       return;
     }
-    final presets = await ref.read(systemPromptPresetsProvider.future);
-    final existingNames = presets.map((p) => p.name).toSet();
-    final db = ref.read(dbProvider);
+    final presets = await db.watchSystemPromptPresets().first;
+    final existingByName = <String, SystemPromptPreset>{
+      for (final p in presets) p.name: p,
+    };
+    final collisionCount = companions
+        .where((c) => existingByName.containsKey(c.name.value))
+        .length;
+    var overwriteExisting = false;
+    if (collisionCount > 0) {
+      if (!context.mounted) return;
+      overwriteExisting = await showConfirmDialog(
+        context,
+        title: '发现同名预设',
+        message: '有 $collisionCount 个预设与现有预设重名。\n是否覆盖已有内容（保留角色绑定）？选「取消」将跳过重名项。',
+        confirmLabel: '覆盖',
+      );
+    }
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final insertedNames = <String>{};
     var imported = 0;
+    var overwritten = 0;
     var skipped = 0;
     for (final c in companions) {
-      if (existingNames.contains(c.name.value)) {
+      final name = c.name.value;
+      final existing = existingByName[name];
+      if (existing != null) {
+        if (overwriteExisting) {
+          await db.updateSystemPromptPreset(
+            existing.id,
+            SystemPromptPresetsCompanion(
+              content: c.content,
+              description: c.description,
+              updatedAt: Value(now),
+            ),
+          );
+          overwritten++;
+        } else {
+          skipped++;
+        }
+        continue;
+      }
+      if (!insertedNames.add(name)) {
         skipped++;
         continue;
       }
       await db.insertSystemPromptPreset(c);
-      existingNames.add(c.name.value);
       imported++;
     }
     if (!context.mounted) return;
-    if (imported == 0) {
+    if (imported == 0 && overwritten == 0) {
       await showErrorDialog(context, '全部与现有预设重名，未导入');
     } else {
-      final msg = skipped > 0
-          ? '已导入 $imported 个预设，跳过 $skipped 个重名'
-          : '已导入 $imported 个预设';
-      await showSuccessDialog(context, msg);
+      final parts = <String>[
+        if (imported > 0) '新增 $imported 个',
+        if (overwritten > 0) '覆盖 $overwritten 个',
+        if (skipped > 0) '跳过 $skipped 个重名',
+      ];
+      await showSuccessDialog(context, '导入完成：${parts.join('，')}');
     }
   }
 
   Future<void> _export(BuildContext context, SystemPromptPreset p) async {
     final json = exportSystemPromptPresetJson(p);
     if (!context.mounted) return;
+    final safeName = p.name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+    final fileName = '${safeName.isEmpty ? 'preset' : safeName}.json';
     await showDialog<void>(
       context: context,
       useRootNavigator: false,
@@ -257,6 +304,26 @@ class SystemPromptPresetScreen extends ConsumerWidget {
             child: const Text('复制 JSON'),
           ),
           TextButton(
+            onPressed: () async {
+              Navigator.of(dialogContext).pop();
+              try {
+                final saved = await FilePicker.saveFile(
+                  fileName: fileName,
+                  mimeType: 'application/json',
+                  bytes: utf8.encode(json),
+                );
+                if (saved != null && context.mounted) {
+                  await showSuccessDialog(context, '预设已保存');
+                }
+              } catch (e) {
+                if (context.mounted) {
+                  await showErrorDialog(context, '保存失败：$e');
+                }
+              }
+            },
+            child: const Text('保存为文件'),
+          ),
+          TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(),
             child: const Text('关闭'),
           ),
@@ -270,6 +337,7 @@ class SystemPromptPresetScreen extends ConsumerWidget {
     WidgetRef ref,
     SystemPromptPreset p,
   ) async {
+    final db = ref.read(dbProvider);
     final ok = await showConfirmDialog(
       context,
       title: '删除预设',
@@ -277,7 +345,7 @@ class SystemPromptPresetScreen extends ConsumerWidget {
       confirmLabel: '删除',
     );
     if (!ok) return;
-    await ref.read(dbProvider).deleteSystemPromptPreset(p.id);
+    await db.deleteSystemPromptPreset(p.id);
     if (context.mounted) await showSuccessDialog(context, '已删除');
   }
 }

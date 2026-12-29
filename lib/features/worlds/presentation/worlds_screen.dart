@@ -69,7 +69,7 @@ class WorldsScreen extends ConsumerWidget {
             data: (books) => books.isEmpty
                 ? const Padding(
                     padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                    child: Text('还没有世界书，点右上角书本图标导入，或「新建」手动创建'),
+                    child: Text('还没有世界书，点右上角「+」导入或新建'),
                   )
                 : Column(
                     children: [
@@ -201,7 +201,12 @@ class WorldsScreen extends ConsumerWidget {
         allowedExtensions: ['json'],
       );
       if (files.isEmpty) return;
-      raw = utf8.decode(await files.first.readAsBytes());
+      try {
+        raw = utf8.decode(await files.first.readAsBytes());
+      } catch (e) {
+        if (context.mounted) await showErrorDialog(context, '读取文件失败：$e');
+        return;
+      }
     }
 
     final companion = parseWorldJson(raw);
@@ -209,8 +214,13 @@ class WorldsScreen extends ConsumerWidget {
       if (context.mounted) await showErrorDialog(context, '不是有效的世界导出 JSON');
       return;
     }
-    await ref.read(dbProvider).insertWorld(companion);
-    if (context.mounted) await showSuccessDialog(context, '已导入');
+    if (!context.mounted) return;
+    try {
+      await ref.read(dbProvider).insertWorld(companion);
+      if (context.mounted) await showSuccessDialog(context, '已导入');
+    } catch (e) {
+      if (context.mounted) await showErrorDialog(context, '导入失败：$e');
+    }
   }
 
   Future<void> _importWorldbook(BuildContext context, WidgetRef ref) async {
@@ -275,14 +285,18 @@ class WorldsScreen extends ConsumerWidget {
     WidgetRef ref,
     World w,
   ) async {
+    final db = ref.read(dbProvider);
     final ok = await showConfirmDialog(
       context,
       title: '删除世界',
-      message: '确定删除「${w.name}」？',
+      message: '确定删除「${w.name}」？\n\n该世界下的全部会话、聊天记录、角色适配与记忆都将被永久删除。',
     );
     if (!ok) return;
-    await ref.read(dbProvider).deleteWorld(w.id);
-    if (context.mounted) await showSuccessDialog(context, '已删除');
+    await db.deleteWorld(w.id);
+    if (context.mounted) {
+      ref.invalidate(worldProvider(w.id));
+      await showSuccessDialog(context, '已删除');
+    }
   }
 
   Future<void> _confirmDeleteBook(
@@ -290,14 +304,18 @@ class WorldsScreen extends ConsumerWidget {
     WidgetRef ref,
     Worldbook b,
   ) async {
+    final db = ref.read(dbProvider);
     final ok = await showConfirmDialog(
       context,
       title: '删除世界书',
       message: '确定删除「${b.name}」？',
     );
     if (!ok) return;
-    await ref.read(dbProvider).deleteWorldbook(b.id);
-    if (context.mounted) await showSuccessDialog(context, '已删除');
+    await db.deleteWorldbook(b.id);
+    if (context.mounted) {
+      ref.invalidate(worldbookProvider(b.id));
+      await showSuccessDialog(context, '已删除');
+    }
   }
 }
 

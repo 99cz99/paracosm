@@ -36,6 +36,19 @@ class StCardParser {
     }
 
     final core = <String, dynamic>{
+      '_mj_card_format': {
+        'spec': root['spec'],
+        'spec_version': root['spec_version'],
+        'wrapped': root['data'] is Map<String, dynamic>,
+        if (root['data'] is Map<String, dynamic>)
+          'envelope': {for (final e in root.entries) if (e.key != 'data') e.key: e.value},
+      },
+      for (final entry in data.entries)
+        if (!const {
+          'name', 'tags', 'character_book', 'worldbook', 'world_book', 'image',
+          '_mj_card_format',
+        }.contains(entry.key))
+          entry.key: entry.value,
       'description': (data['description'] ?? '').toString(),
       'personality': (data['personality'] ?? '').toString(),
       'scenario': (data['scenario'] ?? '').toString(),
@@ -87,12 +100,13 @@ class StCardParser {
         ? List<String>.from((data['tags'] as List).map((e) => e.toString()))
         : <String>[];
 
-    // V3 `assets` array (top-level, beside `data`): `icon` → avatar,
+    // V3 `assets` lives in data; accept older tool exports at the root too.
+    // `icon` → avatar,
     // `emotion`/`background` → gallery of sendable images.
     List<int>? avatarBytes;
     final gallery = <ImportedImage>[];
     final regexScripts = <Map<String, dynamic>>[];
-    final assets = root['assets'];
+    final assets = data['assets'] ?? root['assets'];
     if (assets is List) {
       for (final a in assets) {
         if (a is! Map) continue;
@@ -140,8 +154,6 @@ class StCardParser {
       if (scripts is List) {
         for (final s in scripts) {
           if (s is! Map) continue;
-          if (s['disabled'] == true) continue;
-          if (s['markdownOnly'] != true) continue;
           regexScripts.add(Map<String, dynamic>.from(s));
         }
       }
@@ -175,7 +187,7 @@ class StCardParser {
     final comma = uri.indexOf(',');
     if (comma < 0) return null;
     try {
-      return base64.decode(uri.substring(comma + 1));
+      return UriData.parse(uri).contentAsBytes();
     } catch (_) {
       return null;
     }

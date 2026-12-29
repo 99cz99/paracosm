@@ -1,8 +1,12 @@
+import 'dart:convert';
+
 import 'package:drift/drift.dart';
 import 'package:drift_flutter/drift_flutter.dart';
 import 'package:uuid/uuid.dart';
 
+import '../commands/script_variables.dart';
 import '../config/app_config.dart';
+import '../utils/app_exception.dart';
 import 'tables.dart';
 
 part 'database.g.dart';
@@ -48,13 +52,29 @@ class AppDatabase extends _$AppDatabase {
   /// Tests: inject an in-memory / temp executor.
   AppDatabase.forTesting(super.e);
 
+  int _dataRevision = 0;
+  int get dataRevision => _dataRevision;
+
+  /// Invalidates pending work for rows that a restore may replace under the
+  /// same ID. Called inside the restore transaction before it releases SQLite.
+  void invalidatePendingWrites() => _dataRevision++;
+
   @override
   int get schemaVersion => AppConfig.schemaVersion;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
-        onCreate: (m) async => m.createAll(),
+        onCreate: (m) async {
+          await m.createAll();
+          await _createDefaultProviderIndex();
+        },
         onUpgrade: (m, from, to) async {
+          if (from > to) {
+            throw AppException(
+              '数据库版本 $from 高于此版本支持的 $to。请使用较新的 Paracosm，'
+              '或在旧版本中恢复升级前的兼容备份。',
+            );
+          }
           if (from < 2) {
             // character_relations gained a world_id column and a composite
             // (character_id, world_id) primary key. Recreate the table — the
@@ -209,17 +229,21 @@ worldbook_json IS NOT NULL AND worldbook_json != ''
             // Character image gallery (expressions/backgrounds, JSON manifest).
             await m.addColumn(characters, characters.imageGalleryJson);
           }
-          if (from < 20) {
-            // Per-session bubble/text color overrides (hex strings; null = global).
-            await m.addColumn(sessions, sessions.bubbleUserColor);
-            await m.addColumn(sessions, sessions.bubbleAssistantColor);
-            await m.addColumn(sessions, sessions.userTextColor);
-            await m.addColumn(sessions, sessions.assistantTextColor);
-          }
           if (from < 21) {
-            // Text color split per-role (user/assistant) instead of one column.
-            await m.addColumn(sessions, sessions.userTextColor);
-            await m.addColumn(sessions, sessions.assistantTextColor);
+            // A previous upgrader could add the colors before failing on a
+            // duplicate column. Also handle v20, which had the bubble colors.
+            final rows = await customSelect('PRAGMA table_info(sessions)').get();
+            final columns = rows.map((row) => row.read<String>('name')).toSet();
+            for (final column in [
+              sessions.bubbleUserColor,
+              sessions.bubbleAssistantColor,
+              sessions.userTextColor,
+              sessions.assistantTextColor,
+            ]) {
+              if (!columns.contains(column.$name)) {
+                await m.addColumn(sessions, column);
+              }
+            }
           }
           if (from < 22) {
             // Embedding model per provider + vector-recall cache table.
@@ -230,6 +254,12 @@ worldbook_json IS NOT NULL AND worldbook_json != ''
             // System-prompt preset library + character binding.
             await m.createTable(systemPromptPresets);
             await m.createTable(characterSystemPrompts);
+          }
+          if (from < 24) {
+            await transaction(() async {
+              await _ensureDefaultProvider();
+              await _createDefaultProviderIndex();
+            });
           }
         },
         beforeOpen: (details) async {
@@ -247,8 +277,17 @@ worldbook_json IS NOT NULL AND worldbook_json != ''
   Future<Character?> getCharacter(String id) =>
       (select(characters)..where((t) => t.id.equals(id))).getSingleOrNull();
 
-  Future<Character?> getCharacterByName(String name) =>
-      (select(characters)..where((t) => t.name.equals(name))).getSingleOrNull();
+  /// Returns an import target only if exactly one user character matches.
+  Future<Character?> getCharacterByName(String name) async {
+    final matches = await (select(characters)
+          ..where((t) =>
+              t.name.equals(name) &
+              t.builtInKey.isNull() &
+              t.sourceType.equals('assistant').not())
+          ..limit(2))
+        .get();
+    return matches.length == 1 ? matches.single : null;
+  }
 
   Future<Character?> getCharacterByBuiltInKey(String key) =>
       (select(characters)..where((t) => t.builtInKey.equals(key)))
@@ -303,10 +342,23 @@ worldbook_json IS NOT NULL AND worldbook_json != ''
       into(characterAdaptations).insert(entry);
 
   Future<void> upsertAdaptation(CharacterAdaptationsCompanion entry) =>
-      into(characterAdaptations).insertOnConflictUpdate(entry);
+      into(characterAdaptations).insert(
+        entry,
+        onConflict: DoUpdate(
+          (_) => CharacterAdaptationsCompanion(
+            adaptationJson: entry.adaptationJson,
+            updatedAt: entry.updatedAt,
+          ),
+          target: [characterAdaptations.characterId, characterAdaptations.worldId],
+        ),
+      );
 
-  Future<void> deleteAdaptation(String id) =>
-      (delete(characterAdaptations)..where((t) => t.id.equals(id))).go();
+  Future<void> deleteAdaptation(String id) => transaction(() async {
+        await (update(sessions)..where((t) => t.adaptationId.equals(id)))
+            .write(const SessionsCompanion(adaptationId: Value(null)));
+        await (delete(characterAdaptations)..where((t) => t.id.equals(id)))
+            .go();
+      });
 
   Stream<List<AdaptationWithWorld>> watchAdaptationsFor(String characterId) {
     final query = select(characterAdaptations).join([
@@ -339,10 +391,17 @@ worldbook_json IS NOT NULL AND worldbook_json != ''
       (update(worlds)..where((t) => t.id.equals(id))).write(entry);
 
   /// Deletes a world and every row bound to it (adaptations, sessions,
-  /// relations, skill growth and world memory). Sessions cascade their own
-  /// messages/state via FK.
+  /// relations, skill growth, world memory, vectors, and session variables),
+  /// and reassigns any Group/Story primary `worldId` pointing to this world.
   Future<void> deleteWorld(String id) async {
     await transaction(() async {
+      final affectedSessions = await (select(sessions)
+            ..where((t) => t.worldId.equals(id)))
+          .get();
+      for (final s in affectedSessions) {
+        await ScriptVariables.deleteScope(this, s.id);
+      }
+      await (delete(memoryVectors)..where((t) => t.worldId.equals(id))).go();
       await (delete(characterAdaptations)
             ..where((t) => t.worldId.equals(id)))
           .go();
@@ -357,6 +416,31 @@ worldbook_json IS NOT NULL AND worldbook_json != ''
             ..where((t) => t.worldId.equals(id)))
           .go();
       await (delete(worlds)..where((t) => t.id.equals(id))).go();
+
+      // Reassign Groups / Stories whose primary worldId pointed to the deleted
+      // world (GroupWorlds / StoryWorlds rows already cascaded).
+      final affectedGroups = await (select(groups)
+            ..where((t) => t.worldId.equals(id)))
+          .get();
+      for (final g in affectedGroups) {
+        final remaining = await getGroupWorldIds(g.id);
+        await (update(groups)..where((t) => t.id.equals(g.id))).write(
+          GroupsCompanion(
+            worldId: Value(remaining.isEmpty ? null : remaining.first),
+          ),
+        );
+      }
+      final affectedStories = await (select(stories)
+            ..where((t) => t.worldId.equals(id)))
+          .get();
+      for (final st in affectedStories) {
+        final remaining = await getStoryWorldIds(st.id);
+        await (update(stories)..where((t) => t.id.equals(st.id))).write(
+          StoriesCompanion(
+            worldId: Value(remaining.isEmpty ? null : remaining.first),
+          ),
+        );
+      }
     });
   }
 
@@ -448,7 +532,16 @@ worldbook_json IS NOT NULL AND worldbook_json != ''
   }
 
   Future<void> upsertPairRelation(PairRelationsCompanion entry) =>
-      into(pairRelations).insertOnConflictUpdate(entry);
+      into(pairRelations).insert(
+        entry,
+        onConflict: DoUpdate(
+          (_) => PairRelationsCompanion(
+            relationJson: entry.relationJson,
+            updatedAt: entry.updatedAt,
+          ),
+          target: [pairRelations.groupId, pairRelations.charA, pairRelations.charB],
+        ),
+      );
 
   Future<List<PairRelation>> getPairRelations(String groupId) =>
       (select(pairRelations)..where((t) => t.groupId.equals(groupId))).get();
@@ -604,9 +697,30 @@ worldbook_json IS NOT NULL AND worldbook_json != ''
   Future<void> updateWorldbook(String id, WorldbooksCompanion entry) =>
       (update(worldbooks)..where((t) => t.id.equals(id))).write(entry);
 
-  /// Deletes a worldbook; its bindings are removed via FK cascade.
-  Future<void> deleteWorldbook(String id) =>
-      (delete(worldbooks)..where((t) => t.id.equals(id))).go();
+  /// Deletes a worldbook; its join-table bindings cascade via FK, and any
+  /// session-level `worldbookIdsJson` override referencing it is pruned.
+  Future<void> deleteWorldbook(String id) => transaction(() async {
+        await (delete(worldbooks)..where((t) => t.id.equals(id))).go();
+        final allSessions = await (select(sessions)
+              ..where((t) => t.worldbookIdsJson.isNotNull()))
+            .get();
+        for (final s in allSessions) {
+          final raw = s.worldbookIdsJson;
+          if (raw == null || !raw.contains(id)) continue;
+          try {
+            final decoded = jsonDecode(raw);
+            if (decoded is List) {
+              final next = decoded
+                  .map((e) => e.toString())
+                  .where((e) => e != id)
+                  .toList();
+              await (update(sessions)..where((t) => t.id.equals(s.id))).write(
+                SessionsCompanion(worldbookIdsJson: Value(jsonEncode(next))),
+              );
+            }
+          } catch (_) {}
+        }
+      });
 
   Future<List<Worldbook>> getWorldbooksByIds(Set<String> ids) => ids.isEmpty
       ? Future.value(const [])
@@ -1177,23 +1291,21 @@ worldbook_json IS NOT NULL AND worldbook_json != ''
     ));
   }
 
-  Future<void> deleteSession(String id) async {
-    final session = await getSession(id);
-    if (session == null) return;
-    final characterId = session.characterId;
-    final worldId = session.worldId ?? '';
-    // Deleting a session also clears its world-scoped memory (state / summary /
-    // relation / growth) — memory is tied to the session's lifetime — plus its
-    // message vectors so recalled content never leaks into a rebuilt session.
-    final messageIds = (await getMessages(id)).map((m) => m.id).toList();
-    await transaction(() async {
-      await (delete(sessions)..where((t) => t.id.equals(id))).go();
-      await resetCharacterMemory(characterId, worldId);
-      await resetCharacterRelation(characterId, worldId);
-      await resetCharacterAffinity(characterId, worldId);
-      await deleteMemoryVectorsByIds(messageIds);
-    });
-  }
+  Future<void> deleteSession(String id) => transaction(() async {
+        final session = await getSession(id);
+        if (session == null) return;
+        final characterId = session.characterId;
+        final worldId = session.worldId ?? '';
+        final messageIds = (await getMessages(id)).map((m) => m.id).toList();
+        await (delete(sessions)..where((t) => t.id.equals(id))).go();
+        if (session.memoryEnabled) {
+          await resetCharacterMemory(characterId, worldId);
+          await resetCharacterRelation(characterId, worldId);
+          await resetCharacterAffinity(characterId, worldId);
+        }
+        await deleteMemoryVectorsByIds(messageIds);
+        await ScriptVariables.deleteScope(this, id);
+      });
 
   // ---------------------------------------------------------------------
   // Messages
@@ -1211,23 +1323,29 @@ worldbook_json IS NOT NULL AND worldbook_json != ''
           .get();
 
   Future<int> nextOrderIndex(String sessionId) async {
-    // Max+1 (not count) so a recalled message leaves no gap that would make the
-    // next insert collide with an existing orderIndex.
+    // Do not reuse existing indexes or place new messages behind the summary
+    // cursor if the most recent messages were recalled.
     final maxExpr = messages.orderIndex.max();
     final query = selectOnly(messages)
       ..addColumns([maxExpr])
       ..where(messages.sessionId.equals(sessionId));
     final row = await query.getSingle();
-    return (row.read(maxExpr) ?? -1) + 1;
+    final next = (row.read(maxExpr) ?? -1) + 1;
+    final cursor = (await getSessionState(sessionId))?.summaryIndex ?? 0;
+    return next < cursor ? cursor : next;
   }
 
   Future<void> insertMessage(MessagesCompanion entry) =>
       into(messages).insert(entry);
 
-  /// Recalls (deletes) a single message. Safe for messages mid-conversation
-  /// thanks to [nextOrderIndex] using max+1 rather than count.
-  Future<void> deleteMessage(String id) =>
-      (delete(messages)..where((t) => t.id.equals(id))).go();
+  Future<Message?> getMessage(String id) =>
+      (select(messages)..where((t) => t.id.equals(id))).getSingleOrNull();
+
+  /// Recalls the message and removes it from semantic recall in one transaction.
+  Future<void> deleteMessage(String id) => transaction(() async {
+        await (delete(messages)..where((t) => t.id.equals(id))).go();
+        await deleteMemoryVectorsByIds([id]);
+      });
 
   /// Replaces the opening (orderIndex 0) assistant message, or inserts one when
   /// the session has no opening message yet.
@@ -1352,24 +1470,80 @@ worldbook_json IS NOT NULL AND worldbook_json != ''
   Stream<List<ProviderConfig>> watchProviderConfigs() => select(providerConfigs).watch();
 
   Future<ProviderConfig?> getDefaultProviderConfig() =>
-      (select(providerConfigs)..where((t) => t.isDefault.equals(true)))
-          .getSingleOrNull();
+      _providerPreference().getSingleOrNull();
+
+  SimpleSelectStatement<$ProviderConfigsTable, ProviderConfig> _providerPreference({
+    String? exceptId,
+  }) {
+    final query = select(providerConfigs)
+      ..orderBy([
+        (t) => OrderingTerm.desc(t.isDefault),
+        (t) => OrderingTerm.desc(t.updatedAt),
+        (t) => OrderingTerm.desc(t.createdAt),
+        (t) => OrderingTerm.asc(t.id),
+      ])
+      ..limit(1);
+    if (exceptId != null) query.where((t) => t.id.equals(exceptId).not());
+    return query;
+  }
 
   Future<ProviderConfig?> getProviderConfig(String id) =>
       (select(providerConfigs)..where((t) => t.id.equals(id))).getSingleOrNull();
 
   Future<void> insertProviderConfig(ProviderConfigsCompanion entry) =>
-      into(providerConfigs).insert(entry);
+      transaction(() async {
+        if (entry.isDefault.present && entry.isDefault.value) {
+          await _clearOtherDefaultProviders(entry.id.value);
+        }
+        await into(providerConfigs).insert(entry);
+        await _ensureDefaultProvider();
+      });
 
   Future<void> updateProviderConfig(String id, ProviderConfigsCompanion entry) =>
-      (update(providerConfigs)..where((t) => t.id.equals(id))).write(entry);
+      transaction(() async {
+        final current = await getProviderConfig(id);
+        if (current == null) throw StateError('API Provider 已不存在');
+        if (entry.isDefault.present && entry.isDefault.value) {
+          await _clearOtherDefaultProviders(id);
+        }
+        await (update(providerConfigs)..where((t) => t.id.equals(id))).write(entry);
+        if (current.isDefault && entry.isDefault.present && !entry.isDefault.value) {
+          final replacement = await _providerPreference(exceptId: id).getSingleOrNull();
+          await _setDefaultProvider(replacement?.id ?? id);
+        } else {
+          await _ensureDefaultProvider();
+        }
+      });
 
-  Future<void> deleteProviderConfig(String id) =>
-      (delete(providerConfigs)..where((t) => t.id.equals(id))).go();
+  Future<void> deleteProviderConfig(String id) => transaction(() async {
+        await (delete(providerConfigs)..where((t) => t.id.equals(id))).go();
+        await _ensureDefaultProvider();
+      });
 
-  Future<void> clearDefaultProvider() => (update(providerConfigs)
-        ..where((t) => t.isDefault.equals(true)))
+  Future<void> setDefaultProvider(String id) => transaction(() async {
+        if (await getProviderConfig(id) != null) await _setDefaultProvider(id);
+      });
+
+  Future<void> _ensureDefaultProvider() async {
+    final row = await _providerPreference().getSingleOrNull();
+    if (row != null) await _setDefaultProvider(row.id);
+  }
+
+  Future<void> _setDefaultProvider(String id) async {
+    await _clearOtherDefaultProviders(id);
+    await (update(providerConfigs)
+          ..where((t) => t.id.equals(id) & t.isDefault.equals(false)))
+        .write(const ProviderConfigsCompanion(isDefault: Value(true)));
+  }
+
+  Future<void> _clearOtherDefaultProviders(String id) => (update(providerConfigs)
+        ..where((t) => t.id.equals(id).not() & t.isDefault.equals(true)))
       .write(const ProviderConfigsCompanion(isDefault: Value(false)));
+
+  Future<void> _createDefaultProviderIndex() => customStatement(
+        'CREATE UNIQUE INDEX IF NOT EXISTS provider_configs_one_default '
+        'ON provider_configs (is_default) WHERE is_default = 1',
+      );
 
   // ---------------------------------------------------------------------
   // Sampling presets

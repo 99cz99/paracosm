@@ -68,4 +68,20 @@ void main() {
     const json = '{"description":"没有图"}';
     expect(extractImageNames(json), isEmpty);
   });
+
+  test('detectImportable skips earlier non-importable JSON fence', () {
+    const reply = '先给你一个状态示例：\n'
+        '```json\n{"time":"黄昏","place":"图书馆"}\n```\n'
+        '下面是完整角色卡：\n'
+        '```json\n{"name":"艾琳","description":"图书管理员"}\n```';
+    final r = detectImportable(reply);
+    expect(r?.kind, ImportableKind.character);
+    expect(r?.json, contains('艾琳'));
+  });
+
+  test('detectImportable recognizes ST worldbook with map-shaped entries', () {
+    const json = '{"name":"魔法书","entries":{"0":{"key":["火球"],"content":"基础火系魔法"}}}';
+    final r = detectImportable(json);
+    expect(r?.kind, ImportableKind.worldbook);
+  });
 }

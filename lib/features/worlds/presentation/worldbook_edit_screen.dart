@@ -15,6 +15,7 @@ import '../../../core/network/llm/translator.dart';
 import '../../../core/providers/db_providers.dart';
 import '../../../core/providers/llm_providers.dart';
 import '../../../core/utils/dialogs.dart';
+import 'worlds_providers.dart';
 
 /// Manual worldbook editor: name/description + a list of keyword-triggered
 /// entries. Existing `sources` (imported game text) are preserved on edit.
@@ -32,6 +33,7 @@ class _WorldbookEditScreenState extends ConsumerState<WorldbookEditScreen> {
   final _name = TextEditingController();
   final _description = TextEditingController();
   final List<_EntryController> _entries = [];
+  Map<String, dynamic> _originalBook = const {};
   List<dynamic> _sources = const [];
   bool _loading = false;
   bool _translating = false;
@@ -45,8 +47,9 @@ class _WorldbookEditScreenState extends ConsumerState<WorldbookEditScreen> {
   }
 
   Future<void> _load() async {
-    final book = await ref.read(dbProvider).getWorldbook(widget.worldbookId!);
-    if (book == null) return;
+    final db = ref.read(dbProvider);
+    final book = await db.getWorldbook(widget.worldbookId!);
+    if (book == null || !mounted) return;
     _name.text = book.name;
     _description.text = book.description;
     Map<String, dynamic> data;
@@ -55,23 +58,31 @@ class _WorldbookEditScreenState extends ConsumerState<WorldbookEditScreen> {
     } catch (_) {
       data = const {};
     }
+    _originalBook = Map<String, dynamic>.from(data);
     final entries = data['entries'];
     if (entries is List) {
       for (final e in entries) {
         if (e is! Map) continue;
-        final keys = e['keys'] is List
-            ? (e['keys'] as List).map((k) => k.toString()).join(', ')
+        final map = Map<String, dynamic>.from(e);
+        final useRegex = map['use_regex'] == true;
+        final keys = map['keys'] is List
+            ? (map['keys'] as List)
+                .map((k) => k.toString())
+                .join(useRegex ? '\n' : ', ')
             : '';
         _entries.add(_EntryController(
-          name: (e['comment'] ?? '').toString(),
+          name: (map['comment'] ?? '').toString(),
           keys: keys,
-          content: (e['content'] ?? '').toString(),
-          original: Map<String, dynamic>.from(e),
+          content: (map['content'] ?? '').toString(),
+          enabled: map['enabled'] != false,
+          constant: map['constant'] == true,
+          useRegex: useRegex,
+          original: map,
         ));
       }
     }
     _sources = data['sources'] is List ? data['sources'] as List : const [];
-    if (mounted) setState(() {});
+    setState(() {});
   }
 
   Future<void> _export() async {
@@ -113,19 +124,22 @@ class _WorldbookEditScreenState extends ConsumerState<WorldbookEditScreen> {
     );
   }
 
-  Future<void> _save() async {
-    final name = _name.text.trim();
-    if (name.isEmpty) {
-      await showErrorDialog(context, '请填写世界书名称');
-      return;
-    }
-    final entries = <Map<String, dynamic>>[];
-    for (final e in _entries) {
-      final keys = e.keys.text
-          .split(RegExp(r'[,，、]'))
+  List<String> _splitKeys(_EntryController e) => e.useRegex
+      ? e.keys.text
+          .split('\n')
+          .map((s) => s.trim())
+          .where((s) => s.isNotEmpty)
+          .toList()
+      : e.keys.text
+          .split(RegExp(r'[,，、\n]'))
           .map((s) => s.trim())
           .where((s) => s.isNotEmpty)
           .toList();
+
+  Map<String, dynamic> _buildBookJson(String name) {
+    final entries = <Map<String, dynamic>>[];
+    for (final e in _entries) {
+      final keys = _splitKeys(e);
       final content = e.content.text.trim();
       if (keys.isEmpty && content.isEmpty) continue;
       entries.add({
@@ -133,16 +147,26 @@ class _WorldbookEditScreenState extends ConsumerState<WorldbookEditScreen> {
         'comment': e.name.text.trim(),
         'keys': keys,
         'content': content,
-        'enabled': true,
-        'constant': false,
+        'enabled': e.enabled,
+        'constant': e.constant,
       });
     }
-    final bookJson = <String, dynamic>{
+    return <String, dynamic>{
+      ..._originalBook,
       'name': name,
       'description': _description.text.trim(),
       'entries': entries,
       if (_sources.isNotEmpty) 'sources': _sources,
     };
+  }
+
+  Future<void> _save() async {
+    final name = _name.text.trim();
+    if (name.isEmpty) {
+      await showErrorDialog(context, '请填写世界书名称');
+      return;
+    }
+    final bookJson = _buildBookJson(name);
 
     setState(() => _loading = true);
     final db = ref.read(dbProvider);
@@ -165,6 +189,7 @@ class _WorldbookEditScreenState extends ConsumerState<WorldbookEditScreen> {
           bookJson: Value(jsonEncode(bookJson)),
           updatedAt: Value(now),
         ));
+        if (mounted) ref.invalidate(worldbookProvider(widget.worldbookId!));
       }
       if (mounted) {
         await showSuccessDialog(context, '已保存');
@@ -187,32 +212,23 @@ class _WorldbookEditScreenState extends ConsumerState<WorldbookEditScreen> {
       setState(() => _testResult = '请输入一段文字');
       return;
     }
-    final entries = <Map<String, dynamic>>[];
-    for (final e in _entries) {
-      final keys = e.keys.text
-          .split(RegExp(r'[,，、]'))
-          .map((s) => s.trim())
-          .where((s) => s.isNotEmpty)
-          .toList();
-      entries.add({
-        ...e.original,
-        'comment': e.name.text.trim(),
-        'keys': keys,
-        'content': e.content.text.trim(),
-        'enabled': true,
-        'constant': false,
-      });
-    }
-    final matched = WorldbookMatcher.matchedEntries(
-        jsonEncode({'entries': entries}), input);
-    final lines = matched.map((e) {
-      final name = (e['comment']?.toString() ?? '').trim();
-      return '· ${name.isEmpty ? '（无名称条目）' : name}';
-    }).toList();
+    final bookJson = _buildBookJson(_name.text.trim());
+    final diag = WorldbookMatcher.diagnose(
+      jsonEncode(bookJson),
+      input,
+      applyBudget: true,
+    );
+    final totalTokens = diag.hits.fold(0, (s, h) => s + h.tokens);
+    final lines = diag.hits
+        .map((h) => '· ${h.name}（${h.reasonLabel} · ${h.tokens}t）')
+        .toList();
+    final budgetNote = diag.truncatedCount > 0
+        ? '，预算截断 ${diag.truncatedCount} 条'
+        : '';
     setState(() {
-      _testResult = matched.isEmpty
+      _testResult = diag.hits.isEmpty
           ? '没有命中任何条目，请检查并修改词条的关键词'
-          : '命中 ${matched.length} 条：\n${lines.join('\n')}';
+          : '命中 ${diag.hits.length} 条（约 $totalTokens tokens$budgetNote）：\n${lines.join('\n')}';
     });
   }
 
@@ -224,40 +240,32 @@ class _WorldbookEditScreenState extends ConsumerState<WorldbookEditScreen> {
       final db = ref.read(dbProvider);
       final store = ref.read(secureKeyStoreProvider);
       final config = await resolveActiveProvider(db, store);
+      if (!mounted) return;
       if (config == null) {
-        if (mounted) {
-          await showErrorDialog(context, '请先在「我」中配置 API Provider');
-        }
+        await showErrorDialog(context, '请先在「我」中配置 API Provider');
         return;
       }
 
       final allKeys = <String>[];
       for (final e in _entries) {
-        final keys = e.keys.text
-            .split(RegExp(r'[,，、]'))
-            .map((s) => s.trim())
-            .where((s) => s.isNotEmpty);
-        allKeys.addAll(keys.where(needsTranslation));
+        if (e.useRegex) continue;
+        allKeys.addAll(_splitKeys(e).where(needsTranslation));
       }
       if (allKeys.isEmpty) {
-        if (mounted) await showSuccessDialog(context, '没有需要翻译的英文关键词');
+        await showSuccessDialog(context, '没有需要翻译的英文关键词');
         return;
       }
 
       final translated = await translateKeys(buildLlmProvider(config), allKeys);
+      if (!mounted) return;
       if (translated.isEmpty) {
-        if (mounted) {
-          await showErrorDialog(context, '翻译失败，请检查 API Provider 或重试');
-        }
+        await showErrorDialog(context, '翻译失败，请检查 API Provider 或重试');
         return;
       }
 
       for (final e in _entries) {
-        final keys = e.keys.text
-            .split(RegExp(r'[,，、]'))
-            .map((s) => s.trim())
-            .where((s) => s.isNotEmpty)
-            .toList();
+        if (e.useRegex) continue;
+        final keys = _splitKeys(e);
         final newKeys = <String>[];
         for (final k in keys) {
           newKeys.add(k);
@@ -266,7 +274,7 @@ class _WorldbookEditScreenState extends ConsumerState<WorldbookEditScreen> {
         }
         e.keys.text = newKeys.join(', ');
       }
-      if (mounted) await showSuccessDialog(context, '已翻译关键词，请检查并保存');
+      await showSuccessDialog(context, '已翻译关键词，请检查并保存');
     } catch (e) {
       if (mounted) await showErrorDialog(context, '翻译失败：$e');
     } finally {
@@ -382,7 +390,10 @@ class _WorldbookEditScreenState extends ConsumerState<WorldbookEditScreen> {
                 Expanded(
                   child: TextField(
                     controller: e.keys,
-                    decoration: const InputDecoration(labelText: '关键词（逗号分隔）'),
+                    maxLines: e.useRegex ? null : 1,
+                    decoration: InputDecoration(
+                      labelText: e.useRegex ? '正则关键词（每行一条）' : '关键词（逗号分隔）',
+                    ),
                   ),
                 ),
                 IconButton(
@@ -394,6 +405,24 @@ class _WorldbookEditScreenState extends ConsumerState<WorldbookEditScreen> {
                     e.keys.dispose();
                     e.content.dispose();
                   }),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              children: [
+                FilterChip(
+                  label: const Text('启用'),
+                  selected: e.enabled,
+                  visualDensity: VisualDensity.compact,
+                  onSelected: (v) => setState(() => e.enabled = v),
+                ),
+                FilterChip(
+                  label: const Text('常驻'),
+                  selected: e.constant,
+                  visualDensity: VisualDensity.compact,
+                  onSelected: (v) => setState(() => e.constant = v),
                 ),
               ],
             ),
@@ -414,6 +443,9 @@ class _EntryController {
     String name = '',
     String keys = '',
     String content = '',
+    this.enabled = true,
+    this.constant = false,
+    this.useRegex = false,
     Map<String, dynamic>? original,
   })  : name = TextEditingController(text: name),
         keys = TextEditingController(text: keys),
@@ -423,6 +455,9 @@ class _EntryController {
   final TextEditingController name;
   final TextEditingController keys;
   final TextEditingController content;
+  bool enabled;
+  bool constant;
+  final bool useRegex;
 
   /// The original entry map, kept so extra fields (priority/position/…) survive
   /// an edit round-trip.

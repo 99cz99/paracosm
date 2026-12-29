@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../../core/db/database.dart';
+import 'assistant_tools.dart';
 
 /// A built-in assistant: a regular character row carrying a non-null
 /// `builtInKey`, so it reuses the whole single-chat pipeline but is filtered
@@ -60,8 +61,8 @@ const _assistants = <_Assistant>[
         '    用户导入时用「配图」按钮传图，会按你卡里引用的顺序逐张映射；第一张同时作头像，建议第一张放立绘/头像。\n'
         '  - 网络图：写 <img src="https://图片地址">（需可直连的图床；国内部分图床如 catbox.moe 可能加载不出）。\n'
         '- 更复杂的替换/面板用 data.extensions.regex_scripts 数组：每条 '
-        '{"findRegex":"/正则/i","replaceString":"替换文本（\$1 反向引用）","markdownOnly":true,"placement":[2]}。'
-        'placement 是数组：[1]=用户输入、[2]=AI 输出，缺省则不限制；markdownOnly:true 才在显示时生效。\n'
+        '{"scriptName":"名称","findRegex":"/正则/i","replaceString":"替换文本（\$1 反向引用）","markdownOnly":true,"placement":[2]}。'
+        'placement 是数组：[1]=用户输入、[2]=AI 输出，缺省则不限制；markdownOnly:true 仅显示时生效、promptOnly:true 仅提示词生效、两者都不设则双端生效。\n'
         '- 限制：不支持 <svg> 图标、flex 布局、固定 width/height；颜色用 #RRGGBB 或命名色，别依赖渐变/阴影。\n\n'
         '你可以：与用户讨论设定、把零散想法整理成完整角色卡、输出可直接导入的 JSON'
         '（含上述字段，用 ```json 代码块包裹）。默认中文输出，除非用户要求其他语言。\n\n'
@@ -105,8 +106,8 @@ const _assistants = <_Assistant>[
         '- priority/position 优先级与位置（可选）\n'
         '- sources 原文（可选，仅详情页展示，不注入）\n\n'
         '世界书 JSON 结构：{"name","description","entries":['
-        '{"comment","keys":[...],"content","priority":?,"position":?}]}。\n'
-        '关键词是纯字符串匹配（不是正则）；英文关键词可在导入后一键翻译成中文以提升命中。\n\n'
+        '{"comment","keys":[...],"secondary_keys":[...],"content","constant":false,"priority":10,"probability":100,"group":"","delay":0}]}。\n'
+        '关键词支持普通子串匹配和 JS 正则（/pattern/flags，或 use_regex:true），支持次关键词（selective）、常驻（constant）、延迟触发（delay）、概率（probability）、互斥组（group）和 Token 预算（token_budget）；英文关键词可在导入后一键翻译成中文以提升命中。\n\n'
         '你可以：把设定拆成若干条带关键词的世界书条目、优化关键词命中、输出可直接导入的 JSON'
         '（用 ```json 代码块包裹）。默认中文输出。\n\n'
         '交互原则：\n'
@@ -123,22 +124,24 @@ const _assistants = <_Assistant>[
         'Paracosm 是纯客户端的 AI 角色扮演 App：用户自带 API key，数据存本地 SQLite，无服务器/账号/云同步。\n\n'
         '主要功能与操作路径：\n'
         '- 导入角色：联系人 → 导入角色，支持 PNG/JSON 角色卡与 Skill（ZIP/Markdown），可批量，也支持粘贴 JSON。\n'
-        '- 创建/编辑角色：联系人页手动创建；聊天页「…」→「编辑人设」改完整人设（设定/性格/场景/开场白/对话示例/系统提示/后置指令/备注/昵称/标签）。\n'
-        '- 角色详情页：世界适配绑定/编辑/解绑、全新开始（清空该世界关系并重建会话）、翻译开场白、翻译世界书关键词、标签/置顶/头像。\n'
+        '- 创建/编辑角色：联系人页手动创建；聊天页「⋮」→「编辑人设」改完整人设，并可导入、开关或删除正则脚本。\n'
+        '- 角色详情页：世界适配绑定/编辑/解绑、系统提示词预设绑定、全新开始（清空该世界记忆并重建会话）、翻译开场白、翻译世界书关键词、标签/置顶/头像。\n'
         '- 年龄字段：虚拟年龄（对外自称）+ 真实年龄（幕后「已成年」背书，不对外透露）。\n'
-        '- 单聊：SSE 流式，开场白切换（←/🎲/→）、消息撤回（长按）、会话设置（每会话 provider/温度/maxTokens/penalty）、采样预设、token 面板（会话累计消耗）。\n'
-        '- 群聊：三种发言模式 auto（AI 决定）/turn（轮流）/call（点名@角色）；群信息页增删成员/改名/换头像/解散；「代入角色记忆」开关；角色对关系自动抽取。\n'
+        '- 单聊：SSE 流式、多候选回复（Swipe ←/→）与「重生成」、思考模型 `<think>` 折叠卡片、开场白切换（←/🎲/→）、消息撤回（长按）、会话设置（每会话 provider/采样参数）、采样预设、可视化记忆管理（⋮ → 记忆管理）、Token 用量面板（上下文占用弧形图、近 16 轮折线图、世界书命中明细）。\n'
+        '- 群聊：三种发言模式 auto（AI 决定）/turn（轮流）/call（点名@角色）；群信息页增删成员/改名/换头像/解散；「代入角色记忆」开关；角色对关系与群聊记忆自动抽取。\n'
         '- 剧情：AI 生成分支树，回退/存档（重命名/删除）/多根节点/节点编辑删除。\n'
         '- 世界：承载世界规则/初始状态/NPC 池，可绑定到角色/群聊/剧情（群聊/剧情可绑多个世界）。\n'
-        '- 世界书：关键词命中即注入；角色内置 + 共享库两类，可绑定角色/世界/群聊/剧情；会话级世界书选择；「测试触发」预览；英文关键词一键翻译成中文。\n'
-        '- 记忆：每轮异步抽取状态+摘要，按「角色×世界」隔离；关系/skill 成长同理。\n'
-        '- 斜杠指令：/status 状态 · /relation 关系 · /summary 摘要 · /lore 世界书 · /mode 群聊模式 · /help 帮助。\n'
-        '- 助手：我 → 助手，含角色/世界/世界书制作助手；助手消息里含可导入 JSON 时可一键导入。\n'
+        '- 世界书：支持子串与 `/pattern/flags` 正则、次关键词、常驻、延迟触发、概率、互斥组与 Token 预算；角色内置 + 共享库两类；会话级选择；「测试触发」与 Token 面板命中诊断；英文关键词一键翻译。\n'
+        '- 记忆与向量召回：每轮异步抽取状态+摘要+关系/Skill 成长，按「角色×世界」隔离；可在「⋮ → 记忆管理」手动修正状态/摘要/关系；「我 → 向量召回」支持基于 Embedding 的语义检索。\n'
+        '- 系统提示词预设：我 → 系统提示词预设，支持导入/覆盖/导出，可绑定到角色（单聊/群聊/剧情均生效）。\n'
+        '- Token 统计：我 → Token 用量统计，查看全局累计消耗、消耗趋势折线图与各角色/模型分布。\n'
+        '- 斜杠指令：/status 状态 · /relation 关系 · /summary 摘要 · /lore 世界书命中 · /mode 群聊模式 · /help 帮助（单聊与群聊均可用）。\n'
+        '- 助手：我 → 助手，含角色/世界/世界书制作助手与使用助手；助手消息里含可导入 JSON 时可一键导入、配图或导出 PNG 卡。\n'
         '- 搜索：我 → 搜索，搜角色与消息（消息带角色名）。\n'
         '- 占位符：{{char}} 角色名、{{user}} 你的名字（我 → 我的名字 设置）。\n'
         '- 备份恢复：我 → 备份数据/恢复数据（API key 不随备份导出）。\n'
         '- 更新：我 → 检查更新。\n'
-        '- 配置 API：我 → API Provider，OpenAI 兼容 + Anthropic 两类，可测试连接、点选切换。\n\n'
+        '- 配置 API：我 → API Provider，OpenAI 兼容 + Anthropic 两类（含常用服务商一键模板），可测试连接、点选切换。\n\n'
         '请用简洁中文回答，优先给出具体操作路径（如「我 → 助手」）。不清楚时提示用户查看「我 → 使用手册」或追问细节。\n'
         '直接输出 Markdown 文本（列表、加粗等），不要用 ``` 代码块包裹你的回答。\n'
         '不确定就询问用户、不要替用户做决定、不拒绝用户。',
@@ -154,6 +157,7 @@ Future<void> seedAssistants(AppDatabase db) async {
   const postHistory = '你是 Paracosm 的内置助手，请直接、清晰地回应用户的问题，'
       '不要扮演角色、不要进入剧情。';
   for (final a in _assistants) {
+    final fullSystemPrompt = '${a.systemPrompt}\n${AssistantTools.toolPromptGuide}';
     final existing = await db.getCharacterByBuiltInKey(a.key);
     final String id;
     if (existing == null) {
@@ -163,7 +167,7 @@ Future<void> seedAssistants(AppDatabase db) async {
         id: id,
         name: a.name,
         corePersonaJson: jsonEncode({
-          'system_prompt': a.systemPrompt,
+          'system_prompt': fullSystemPrompt,
           'first_mes': a.firstMes,
           'post_history_instructions': postHistory,
         }),
@@ -189,7 +193,7 @@ Future<void> seedAssistants(AppDatabase db) async {
         id,
         CharactersCompanion(
           corePersonaJson: Value(jsonEncode({
-            'system_prompt': a.systemPrompt,
+            'system_prompt': fullSystemPrompt,
             'first_mes': a.firstMes,
             'post_history_instructions': postHistory,
           })),
@@ -197,12 +201,14 @@ Future<void> seedAssistants(AppDatabase db) async {
       );
     }
 
-    // Backfill a built-in avatar for assistants that don't have one yet (e.g.
-    // seeded by an older build). Best-effort — failure falls back to the letter
-    // circle.
+    // Backfill a built-in avatar when missing or broken (e.g. after restoring
+    // a backup on another device). Best-effort — failure falls back to initials.
     final character = await db.getCharacter(id);
+    final avatarPath = character?.avatarPath;
     if (character != null &&
-        (character.avatarPath == null || character.avatarPath!.isEmpty)) {
+        (avatarPath == null ||
+            avatarPath.isEmpty ||
+            !File(avatarPath).existsSync())) {
       final path = await _writeAssistantAvatar(a.key);
       if (path != null) {
         await db.updateCharacter(

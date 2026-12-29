@@ -1,7 +1,33 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:paracosm/core/import/regex_script.dart';
 import 'package:paracosm/core/utils/regex_scripts.dart';
 
 void main() {
+  test('ST captures expand once, with match, named groups and trimming', () {
+    expect(applyRegexScripts([
+      {'findRegex': r'/(?<word>a)(\$1)/',
+       'replaceString': r'$2|$<word>|{{MATCH}}|$99|$&|$$',
+       'trimStrings': ['a']},
+    ], r'a$1'), r'$1||$1||$&|$$');
+  });
+  test('combined prompt and markdown flags apply in both stages', () {
+    final scripts = [
+      {'findRegex': '/a/g', 'replaceString': 'b',
+       'promptOnly': true, 'markdownOnly': true},
+    ];
+    expect(applyRegexScripts(scripts, 'a'), 'b');
+    expect(applyPromptRegexScripts(scripts, 'a'), 'b');
+  });
+  test('slash patterns respect the global flag', () {
+    expect(applyRegexScripts([
+      {'findRegex': '/a/', 'replaceString': 'b'},
+    ], 'aa'), 'ba');
+    expect(applyRegexScripts([
+      {'findRegex': '/a/g', 'replaceString': 'b'},
+    ], 'aa'), 'bb');
+  });
   test('applies a JS regex script with \$1 backreference', () {
     final scripts = [
       {
@@ -124,5 +150,88 @@ void main() {
       applyRegexScripts(scripts, '<WX>hi</WX>', role: 'assistant', depth: 4),
       '',
     );
+  });
+
+  test('{{match}} followed by digits is not misparsed as a capture group', () {
+    final scripts = [
+      {
+        'findRegex': '/(hi)/g',
+        'replaceString': '[{{match}}1|{{match}}00]',
+        'markdownOnly': true,
+      },
+    ];
+    expect(applyRegexScripts(scripts, 'hi'), '[hi1|hi00]');
+  });
+
+  test('dual-mode script (neither markdownOnly nor promptOnly) runs in both stages', () {
+    final scripts = [
+      {'findRegex': '/foo/g', 'replaceString': 'bar'},
+    ];
+    expect(applyRegexScripts(scripts, 'foo'), 'bar');
+    expect(applyPromptRegexScripts(scripts, 'foo'), 'bar');
+  });
+
+  test('substituteRegex expands {{char}}/{{user}} raw (1) and escaped (2)', () {
+    final rawScripts = [
+      {
+        'findRegex': '/{{char}}/g',
+        'replaceString': 'HERO',
+        'substituteRegex': 1,
+      },
+    ];
+    expect(
+      applyRegexScripts(rawScripts, 'A+B said hi', charName: 'A+B'),
+      'A+B said hi', // raw A+B matches "AAB", not literal "A+B"
+    );
+    expect(
+      applyRegexScripts(rawScripts, 'AB said hi', charName: 'A+B'),
+      'HERO said hi',
+    );
+
+    final escapedScripts = [
+      {
+        'findRegex': '/{{char}}|{{user}}/g',
+        'replaceString': 'X',
+        'substituteRegex': 2,
+      },
+    ];
+    expect(
+      applyPromptRegexScripts(
+        escapedScripts,
+        'A+B met [U]',
+        charName: 'A+B',
+        userName: '[U]',
+      ),
+      'X met X',
+    );
+  });
+
+  test('parseRegexScriptImport validates findRegex and supports wrapper', () {
+    // Rejects arbitrary JSON without findRegex.
+    expect(
+      parseRegexScriptImport(jsonEncode({'name': 'not a regex', 'content': 'x'})),
+      isEmpty,
+    );
+    // Rejects empty findRegex.
+    expect(
+      parseRegexScriptImport(jsonEncode({'scriptName': 'empty', 'findRegex': '  '})),
+      isEmpty,
+    );
+    // Accepts single valid script.
+    final single = parseRegexScriptImport(jsonEncode({
+      'scriptName': 'clean',
+      'findRegex': '/a/g',
+      'replaceString': 'b',
+    }));
+    expect(single, hasLength(1));
+    // Accepts {regex_scripts: [...]} wrapper and filters invalid entries.
+    final wrapped = parseRegexScriptImport(jsonEncode({
+      'regex_scripts': [
+        {'scriptName': 'ok', 'findRegex': '/x/g', 'replaceString': 'y'},
+        {'scriptName': 'bad', 'findRegex': ''},
+      ],
+    }));
+    expect(wrapped, hasLength(1));
+    expect(wrapped.first['scriptName'], 'ok');
   });
 }

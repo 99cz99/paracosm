@@ -17,7 +17,11 @@ class AnthropicProvider implements LlmProvider {
     required this.apiKey,
     this.extraParams = const {},
     Dio? dio,
-  }) : _dio = dio ?? Dio();
+  }) : _dio = dio ??
+            Dio(BaseOptions(
+              connectTimeout: const Duration(seconds: 30),
+              receiveTimeout: const Duration(seconds: 120),
+            ));
 
   @override
   final String id;
@@ -42,7 +46,10 @@ class AnthropicProvider implements LlmProvider {
   @override
   Stream<ChatChunk> streamChat(ChatRequest request) async* {
     _cancelToken = CancelToken();
-    final url = '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/v1/messages';
+    final trimmedBase = baseUrl.replaceAll(RegExp(r'/+$'), '');
+    final url = trimmedBase.endsWith('/v1')
+        ? '$trimmedBase/messages'
+        : '$trimmedBase/v1/messages';
 
     // Anthropic forbids a "system" role inside messages; it lives top-level.
     final messages = request.messages
@@ -56,7 +63,9 @@ class AnthropicProvider implements LlmProvider {
       'max_tokens': request.maxTokens,
       'stream': true,
       'temperature': request.temperature,
-      'top_p': request.topP,
+      // Newer Claude models reject requests specifying both temperature and
+      // top_p; only send top_p when the caller explicitly lowered it.
+      if (request.topP < 1.0) 'top_p': request.topP,
       if (request.systemPrompt != null && request.systemPrompt!.isNotEmpty)
         // Emit the system prompt as a single cached block so Anthropic's
         // prompt caching can reuse it across turns (stable prefix → cache hit).
@@ -86,16 +95,23 @@ class AnthropicProvider implements LlmProvider {
         cancelToken: _cancelToken,
       );
     } on DioException catch (e) {
-      throw mapDioException(e);
+      throw await mapDioExceptionAsync(e);
     }
 
     final lineStream = utf8.decoder
         .bind(response.data!.stream)
         .transform(const LineSplitter());
 
+    var inThinking = false;
     await for (final event in lineStream.transform(SseParser())) {
       if (event.event == 'ping' || event.data.isEmpty) continue;
-      if (event.event == 'message_stop') return;
+      if (event.event == 'message_stop') {
+        if (inThinking) {
+          inThinking = false;
+          yield ChatChunk(textDelta: '</think>');
+        }
+        return;
+      }
 
       final Object? decoded;
       try {
@@ -114,13 +130,51 @@ class AnthropicProvider implements LlmProvider {
       }
 
       switch (event.event) {
+        case 'message_start':
+          // Anthropic reports input_tokens (including cached prompt tokens) on
+          // message_start, whereas message_delta only reports output_tokens.
+          final message = decoded['message'];
+          final usage = message is Map ? message['usage'] : null;
+          if (usage is Map) {
+            final baseIn = (usage['input_tokens'] as num?)?.toInt() ?? 0;
+            final cacheRead =
+                (usage['cache_read_input_tokens'] as num?)?.toInt() ?? 0;
+            final cacheCreate =
+                (usage['cache_creation_input_tokens'] as num?)?.toInt() ?? 0;
+            final totalIn = baseIn + cacheRead + cacheCreate;
+            if (totalIn > 0) {
+              yield ChatChunk(promptTokens: totalIn, metadata: decoded);
+            }
+          }
+          break;
         case 'content_block_delta':
           final delta = decoded['delta'];
-          if (delta is Map && delta['type'] == 'text_delta') {
-            yield ChatChunk(
-              textDelta: delta['text'] as String?,
-              metadata: decoded,
-            );
+          if (delta is Map && delta['type'] == 'thinking_delta') {
+            final thinking = delta['thinking'];
+            if (thinking is String && thinking.isNotEmpty) {
+              final prefix = inThinking ? '' : '<think>';
+              inThinking = true;
+              yield ChatChunk(
+                textDelta: '$prefix$thinking',
+                metadata: decoded,
+              );
+            }
+          } else if (delta is Map && delta['type'] == 'text_delta') {
+            final text = delta['text'];
+            if (text is String && text.isNotEmpty) {
+              final prefix = inThinking ? '</think>\n' : '';
+              inThinking = false;
+              yield ChatChunk(
+                textDelta: '$prefix$text',
+                metadata: decoded,
+              );
+            }
+          }
+          break;
+        case 'content_block_stop':
+          if (inThinking) {
+            inThinking = false;
+            yield ChatChunk(textDelta: '</think>\n');
           }
           break;
         case 'message_delta':
@@ -129,15 +183,21 @@ class AnthropicProvider implements LlmProvider {
           yield ChatChunk(
             finishReason:
                 delta is Map ? delta['stop_reason']?.toString() : null,
-            promptTokens: usage is Map ? usage['input_tokens'] as int? : null,
-            completionTokens:
-                usage is Map ? usage['output_tokens'] as int? : null,
+            promptTokens: usage is Map
+                ? (usage['input_tokens'] as num?)?.toInt()
+                : null,
+            completionTokens: usage is Map
+                ? (usage['output_tokens'] as num?)?.toInt()
+                : null,
             metadata: decoded,
           );
           break;
         default:
           break;
       }
+    }
+    if (inThinking) {
+      yield ChatChunk(textDelta: '</think>');
     }
   }
 

@@ -9,9 +9,11 @@ import 'package:uuid/uuid.dart';
 
 import '../../../core/background/reply_background.dart';
 import '../../../core/commands/slash_commands.dart';
+import '../../../core/commands/script_variables.dart';
 import '../../../core/db/database.dart';
 import '../../../core/memory/vector_store.dart';
 import '../../../core/network/llm/llm_provider.dart';
+import '../../../core/network/llm/provider_config.dart';
 import '../../../core/network/llm/provider_factory.dart';
 import '../../../core/network/llm/token_estimator.dart';
 import '../../../core/providers/db_providers.dart';
@@ -20,6 +22,7 @@ import '../../../core/utils/app_exception.dart';
 import '../../../core/utils/prompt_template.dart';
 import '../../../core/utils/regex_scripts.dart';
 import '../../../core/world/world_context.dart';
+import '../../assistant/data/assistant_tools.dart';
 import '../data/memory_service.dart';
 
 /// A built system-prompt section; [text] already includes its `【label】` header.
@@ -42,12 +45,14 @@ class TokenUsage {
     required this.historyTokens,
     required this.contextLimit,
     required this.outputReserve,
+    this.worldbookHits = const [],
   });
 
   final List<({String label, int tokens})> sections;
   final int historyTokens;
   final int contextLimit;
   final int outputReserve;
+  final List<WorldbookHit> worldbookHits;
 
   int get baseTokens =>
       sections.fold(0, (sum, e) => sum + e.tokens) + historyTokens;
@@ -87,6 +92,9 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
   /// Per-session in-flight streams. Keyed by sessionId so any number of single
   /// chats can generate concurrently without stepping on each other.
   final Map<String, _SessionStream> _streams = {};
+  final Map<String, Object> _memoryJobs = {};
+
+  bool isBusy(String sessionId) => _streams.containsKey(sessionId);
 
   @override
   ChatUiState build() {
@@ -97,6 +105,7 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
         s.provider?.cancel();
       }
       _streams.clear();
+      _memoryJobs.clear();
     });
     return const ChatUiState();
   }
@@ -115,11 +124,20 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
 
   Future<void> sendMessage(String sessionId, String text) async {
     final trimmed = text.trim();
-    if (trimmed.isEmpty || _streams[sessionId]?.isGenerating == true) return;
+    if (trimmed.isEmpty) return;
+    await _runTurn(sessionId, (stream) => _sendMessage(sessionId, trimmed, stream),
+        showGenerating: !trimmed.startsWith('/'));
+  }
 
+  Future<void> _sendMessage(String sessionId, String trimmed, _SessionStream stream) async {
     // Slash commands run locally and never touch the LLM.
     if (trimmed.startsWith('/')) {
-      await _runCommand(sessionId, trimmed);
+      final db = ref.read(dbProvider);
+      await db.transaction(() async {
+        if (stream.revision == db.dataRevision) {
+          await _runCommand(sessionId, trimmed);
+        }
+      });
       return;
     }
 
@@ -127,18 +145,21 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
 
     // 1. Persist the user message immediately.
     final now = DateTime.now().millisecondsSinceEpoch;
-    final userIdx = await db.nextOrderIndex(sessionId);
-    await db.insertMessage(MessagesCompanion.insert(
-      id: _uuid.v4(),
-      sessionId: sessionId,
-      role: 'user',
-      content: trimmed,
-      orderIndex: userIdx,
-      timestamp: now,
-    ));
-    await db.touchSession(sessionId, now);
-
-    await _runReply(sessionId);
+    final saved = await db.transaction(() async {
+      if (stream.revision != db.dataRevision) return false;
+      final userIdx = await db.nextOrderIndex(sessionId);
+      await db.insertMessage(MessagesCompanion.insert(
+        id: _uuid.v4(),
+        sessionId: sessionId,
+        role: 'user',
+        content: trimmed,
+        orderIndex: userIdx,
+        timestamp: now,
+      ));
+      await db.touchSession(sessionId, now);
+      return true;
+    });
+    if (saved) await _runReply(sessionId, stream);
   }
 
   /// Persists uploaded attachments (images → shown + sent to the model
@@ -150,94 +171,132 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
     List<({String path, String name})> files = const [],
     String? caption,
   }) async {
-    if (_streams[sessionId]?.isGenerating == true) return;
     final cap = caption?.trim();
     if (images.isEmpty && files.isEmpty && (cap == null || cap.isEmpty)) {
       return;
     }
+    await _runTurn(sessionId, (stream) =>
+        _sendAttachments(sessionId, images, files, cap, stream));
+  }
+
+  Future<void> _sendAttachments(
+    String sessionId,
+    List<String> images,
+    List<({String path, String name})> files,
+    String? cap,
+    _SessionStream stream,
+  ) async {
     final db = ref.read(dbProvider);
-    final now = DateTime.now().millisecondsSinceEpoch;
-    for (final img in images) {
-      final idx = await db.nextOrderIndex(sessionId);
-      await db.insertMessage(MessagesCompanion.insert(
-        id: _uuid.v4(),
-        sessionId: sessionId,
-        role: 'user',
-        content: img,
-        orderIndex: idx,
-        timestamp: now,
-        type: const Value('image'),
-        visibleToAi: const Value(true),
-      ));
-    }
     final fileTexts = <String>[];
     final fileNotes = <String>[];
-    for (final f in files) {
-      final idx = await db.nextOrderIndex(sessionId);
-      await db.insertMessage(MessagesCompanion.insert(
-        id: _uuid.v4(),
-        sessionId: sessionId,
-        role: 'user',
-        content: f.path,
-        orderIndex: idx,
-        timestamp: now,
-        type: const Value('file'),
-        visibleToAi: const Value(false),
-        metadata: Value(jsonEncode({'filename': f.name})),
-      ));
-      final text = await _readTextFile(f.path);
-      if (text != null) {
-        fileTexts.add('（用户上传了文件：${f.name}）\n\n$text');
+    for (final file in files) {
+      final text = await _readTextFile(file.path);
+      if (text == null) {
+        fileNotes.add(file.name);
       } else {
-        fileNotes.add(f.name);
+        fileTexts.add('（用户上传了文件：${file.name}）\n\n$text');
       }
     }
-    if (fileTexts.isNotEmpty) {
-      final idx = await db.nextOrderIndex(sessionId);
-      await db.insertMessage(MessagesCompanion.insert(
-        id: _uuid.v4(),
-        sessionId: sessionId,
-        role: 'user',
-        content: fileTexts.join('\n\n'),
-        orderIndex: idx,
-        timestamp: now,
-      ));
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final saved = await db.transaction(() async {
+      if (stream.revision != db.dataRevision) return false;
+      var index = await db.nextOrderIndex(sessionId);
+      for (final img in images) {
+        await db.insertMessage(MessagesCompanion.insert(
+          id: _uuid.v4(),
+          sessionId: sessionId,
+          role: 'user',
+          content: img,
+          orderIndex: index++,
+          timestamp: now,
+          type: const Value('image'),
+        ));
+      }
+      for (final file in files) {
+        await db.insertMessage(MessagesCompanion.insert(
+          id: _uuid.v4(),
+          sessionId: sessionId,
+          role: 'user',
+          content: file.path,
+          orderIndex: index++,
+          timestamp: now,
+          type: const Value('file'),
+          visibleToAi: const Value(false),
+          metadata: Value(jsonEncode({'filename': file.name})),
+        ));
+      }
+      for (final text in [
+        if (fileTexts.isNotEmpty) fileTexts.join('\n\n'),
+        if (fileNotes.isNotEmpty) '（用户上传了文件：${fileNotes.join('、')}）',
+        if (cap != null && cap.isNotEmpty) cap,
+      ]) {
+        await db.insertMessage(MessagesCompanion.insert(
+          id: _uuid.v4(),
+          sessionId: sessionId,
+          role: 'user',
+          content: text,
+          orderIndex: index++,
+          timestamp: now,
+        ));
+      }
+      await db.touchSession(sessionId, now);
+      return true;
+    });
+    if (saved) await _runReply(sessionId, stream);
+  }
+
+  Future<void> _runTurn(
+    String sessionId,
+    Future<void> Function(_SessionStream) send, {
+    bool showGenerating = true,
+  }) async {
+    if (_streams.containsKey(sessionId)) {
+      throw AppException('当前会话正在处理上一条消息');
     }
-    if (fileNotes.isNotEmpty) {
-      final idx = await db.nextOrderIndex(sessionId);
-      await db.insertMessage(MessagesCompanion.insert(
-        id: _uuid.v4(),
-        sessionId: sessionId,
-        role: 'user',
-        content: '（用户上传了文件：${fileNotes.join('、')}）',
-        orderIndex: idx,
-        timestamp: now,
-      ));
-    }
-    if (cap != null && cap.isNotEmpty) {
-      final idx = await db.nextOrderIndex(sessionId);
-      await db.insertMessage(MessagesCompanion.insert(
-        id: _uuid.v4(),
-        sessionId: sessionId,
-        role: 'user',
-        content: cap,
-        orderIndex: idx,
-        timestamp: now,
-      ));
-    }
-    await db.touchSession(sessionId, now);
-    if (images.isNotEmpty ||
-        (cap != null && cap.isNotEmpty) ||
-        fileTexts.isNotEmpty ||
-        fileNotes.isNotEmpty) {
-      await _runReply(sessionId);
+    final stream = _SessionStream(ref.read(dbProvider).dataRevision);
+    _streams[sessionId] = stream;
+    if (showGenerating) _setStream(sessionId, text: '', isGenerating: true);
+    try {
+      await send(stream);
+    } finally {
+      if (identical(_streams[sessionId], stream)) {
+        _streams.remove(sessionId);
+        if (showGenerating) {
+          _clearStream(sessionId);
+          if (!state.anyGenerating) await stopReplyForeground();
+        }
+      }
     }
   }
 
+  /// Regenerates the latest assistant reply and appends the new output to its
+  /// `metadata['swipes']` candidate list so the user can swipe between versions.
+  Future<void> regenerateLastReply(String sessionId) async {
+    await _runTurn(sessionId, (stream) async {
+      final db = ref.read(dbProvider);
+      final messages = await db.getMessages(sessionId);
+      final visible = messages.where((m) => m.visibleToAi).toList();
+      final hasUserReply = visible.any((m) => m.role == 'user');
+      if (!hasUserReply || visible.isEmpty) {
+        throw AppException('当前没有可重新生成的回复');
+      }
+      final last = visible.last;
+      if (last.role != 'assistant' || last.type != null) {
+        throw AppException('只能重新生成最新一条角色回复');
+      }
+      await _runReply(sessionId, stream, replaceMessageId: last.id);
+    });
+  }
+
   /// Resolves the provider and streams the reply for a freshly-persisted user
-  /// turn (text or image).
-  Future<void> _runReply(String sessionId) async {
+  /// turn (text or image), or regenerates [replaceMessageId] as a new swipe.
+  Future<void> _runReply(
+    String sessionId,
+    _SessionStream stream, {
+    String? replaceMessageId,
+  }) async {
     final db = ref.read(dbProvider);
+    if (stream.cancelling || stream.revision != db.dataRevision) return;
 
     // 1. Load the session to pick its API + sampling params.
     final session = await db.getSession(sessionId);
@@ -253,18 +312,20 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
     }
 
     // 3. Build the request from the session's character + history.
-    final request = await _buildRequest(db, session);
+    if (stream.cancelling || stream.revision != db.dataRevision) return;
+    final character = await db.getCharacter(session.characterId);
+    final isBuiltInAssistant = character?.builtInKey != null;
+    final request = await _buildRequest(
+      db,
+      session,
+      config,
+      excludeMessageId: replaceMessageId,
+    );
+    if (stream.cancelling || stream.revision != db.dataRevision) return;
 
     // 4. Stream and accumulate in a per-session slot so other single chats can
     // keep generating concurrently.
-    final stream = _streams.putIfAbsent(sessionId, _SessionStream.new);
-    stream.isGenerating = true;
-    stream.cancelling = false;
-    stream.buffer.clear();
-    stream.provider = buildLlmProvider(config);
-    _setStream(sessionId, text: '', isGenerating: true);
-
-    final provider = stream.provider!;
+    final provider = stream.provider = buildLlmProvider(config);
     String? finishReason;
     int? promptTokens;
     int? completionTokens;
@@ -273,7 +334,9 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
     // nudge and keep generating, so long replies aren't truncated.
     var messages = request.messages;
     const maxContinues = 5;
+    const maxReadToolLoops = 4;
     var continues = 0;
+    var readToolLoops = 0;
     try {
       while (true) {
         final req = ChatRequest(
@@ -289,6 +352,7 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
         finishReason = null;
         try {
           await for (final chunk in provider.streamChat(req)) {
+            if (stream.cancelling || stream.revision != db.dataRevision) return;
             if (chunk.finishReason != null) finishReason = chunk.finishReason;
             if (chunk.promptTokens != null) {
               promptTokens = (promptTokens ?? 0) + chunk.promptTokens!;
@@ -304,29 +368,21 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
             }
           }
         } catch (e) {
-          _clearStream(sessionId);
-          if (stream.cancelling) return;
+          if (stream.cancelling || stream.revision != db.dataRevision) return;
           if (stream.buffer.isNotEmpty) {
             // Stream interrupted mid-reply (e.g. network dropped) — persist the
             // partial text so it isn't lost, then stop quietly.
             try {
-              if (await db.getSession(sessionId) != null) {
-                await _persistAssistant(
-                  db,
-                  sessionId,
-                  stream.buffer.toString(),
-                  promptTokens: promptTokens,
-                  completionTokens: completionTokens,
-                  model: config.model,
-                );
-              }
+              await _commitReply(db, sessionId, stream, config,
+                  promptTokens, completionTokens,
+                  replaceMessageId: replaceMessageId);
             } catch (_) {}
             return;
           }
           rethrow;
         }
 
-        if (stream.cancelling) return;
+        if (stream.cancelling || stream.revision != db.dataRevision) return;
 
         final truncated =
             finishReason == 'length' || finishReason == 'max_tokens';
@@ -340,6 +396,39 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
           continues++;
           continue;
         }
+
+        // Built-in assistant read-only tool loop: auto-execute read actions
+        // against the local database and feed real results back so the final
+        // reply is grounded in actual user data.
+        if (isBuiltInAssistant && readToolLoops < maxReadToolLoops) {
+          final fullText = stream.buffer.toString();
+          final readActions =
+              parseAssistantActions(fullText).where((a) => a.isRead).toList();
+          if (readActions.isNotEmpty) {
+            _setStream(sessionId, text: '正在读取本地数据…', isGenerating: true);
+            final results = <String>[];
+            for (final action in readActions) {
+              final data = await AssistantTools.executeRead(db, action);
+              results.add('【${action.tool}】\n$data');
+            }
+            if (stream.cancelling || stream.revision != db.dataRevision) return;
+            messages = [
+              ...messages,
+              ChatMessage(role: 'assistant', content: fullText),
+              ChatMessage(
+                role: 'user',
+                content: '【工具返回结果】\n${results.join('\n\n')}\n\n'
+                    '请基于以上真实数据直接回答用户；若还需读取其他对象可继续输出读取工具标签，'
+                    '若要修改或删除数据请在说明后输出写入工具标签（用户将在确认卡片中点击应用）。',
+              ),
+            ];
+            stream.buffer.clear();
+            _setStream(sessionId, text: '', isGenerating: true);
+            readToolLoops++;
+            continues = 0;
+            continue;
+          }
+        }
         break;
       }
 
@@ -347,51 +436,99 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
       // reply lands in the list before the streaming bubble is dropped — avoids
       // a one-frame flicker.
       if (stream.buffer.isEmpty) {
-        _clearStream(sessionId);
         throw AppException(
           finishReason == 'length' || finishReason == 'max_tokens'
               ? '回复未生成：已达最大 token 数限制。请调高「会话设置」里的最大 token（思考型模型建议 8192+）。'
               : '未收到模型回复，请重试。',
         );
       }
-      try {
-        if (await db.getSession(sessionId) != null) {
-          await _persistAssistant(
-            db,
-            sessionId,
-            stream.buffer.toString(),
-            promptTokens: promptTokens,
-            completionTokens: completionTokens,
-            model: config.model,
-          );
-          await db.addSessionTokens(
-            sessionId,
-            promptTokens ?? 0,
-            completionTokens ?? 0,
-          );
-          unawaited(_runMemoryUpdate(db, sessionId));
-        }
-      } catch (_) {
-        // Session deleted mid-stream — nothing to persist.
-      } finally {
-        // Keep the reply text in the streaming slot (mark it done) until the
-        // DB watch delivers the persisted message — otherwise the bubble
-        // flashes empty for a frame after streaming ends.
-        _setStream(sessionId,
-            text: stream.buffer.toString(), isGenerating: false);
-      }
+      final saved = await _commitReply(
+        db, sessionId, stream, config, promptTokens, completionTokens,
+        replaceMessageId: replaceMessageId,
+      );
+      if (saved) unawaited(_runMemoryUpdate(db, sessionId, stream.revision));
     } finally {
-      _streams.remove(sessionId);
-      if (_streams.isEmpty) await stopReplyForeground();
+      await provider.cancel();
     }
   }
+
+  Future<bool> _commitReply(
+    AppDatabase db,
+    String sessionId,
+    _SessionStream stream,
+    LlmProviderConfig config,
+    int? promptTokens,
+    int? completionTokens, {
+    String? replaceMessageId,
+  }) => db.transaction(() async {
+    final live = await db.getSession(sessionId);
+    if (live == null || stream.cancelling || stream.revision != db.dataRevision) {
+      return false;
+    }
+    if (replaceMessageId != null) {
+      final target = await db.getMessage(replaceMessageId);
+      if (target == null) return false;
+      final newContent = stream.buffer.toString();
+      if (newContent.isEmpty) return false;
+      Map<String, dynamic> metadata;
+      try {
+        final decoded = jsonDecode(target.metadata);
+        metadata = decoded is Map<String, dynamic>
+            ? Map<String, dynamic>.from(decoded)
+            : <String, dynamic>{};
+      } catch (_) {
+        metadata = <String, dynamic>{};
+      }
+      final existingSwipes = metadata['swipes'];
+      final swipes = existingSwipes is List
+          ? existingSwipes.map((e) => e.toString()).toList()
+          : <String>[target.content];
+      swipes.add(newContent);
+      metadata['swipes'] = swipes;
+      metadata['swipe_id'] = swipes.length - 1;
+      final prevSpentPrompt = (metadata['spentPromptTokens'] as num?)?.toInt() ??
+          (metadata['promptTokens'] as num?)?.toInt() ??
+          0;
+      final prevSpentCompletion =
+          (metadata['spentCompletionTokens'] as num?)?.toInt() ??
+              (metadata['completionTokens'] as num?)?.toInt() ??
+              0;
+      if (promptTokens != null) {
+        metadata['promptTokens'] = promptTokens;
+        metadata['spentPromptTokens'] = prevSpentPrompt + promptTokens;
+      }
+      if (completionTokens != null) {
+        metadata['completionTokens'] = completionTokens;
+        metadata['spentCompletionTokens'] =
+            prevSpentCompletion + completionTokens;
+      }
+      metadata['model'] = config.model;
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      await (db.update(db.messages)..where((t) => t.id.equals(replaceMessageId)))
+          .write(MessagesCompanion(
+        content: Value(newContent),
+        metadata: Value(jsonEncode(metadata)),
+        timestamp: Value(ts),
+      ));
+      await db.deleteMemoryVectorsByIds([replaceMessageId]);
+      await db.touchSession(sessionId, ts);
+    } else {
+      await _persistAssistant(
+        db, sessionId, stream.buffer.toString(),
+        promptTokens: promptTokens,
+        completionTokens: completionTokens,
+        model: config.model,
+      );
+    }
+    await db.addSessionTokens(sessionId, promptTokens ?? 0, completionTokens ?? 0);
+    return true;
+  });
 
   void cancel(String sessionId) {
     final stream = _streams[sessionId];
     if (stream == null) return;
     stream.cancelling = true;
     stream.provider?.cancel();
-    _clearStream(sessionId);
   }
 
   void _setStream(
@@ -482,55 +619,94 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
     await db.touchSession(sessionId, ts);
   }
 
-  Future<ChatRequest> _buildRequest(AppDatabase db, Session session) async {
+  Future<ChatRequest> _buildRequest(
+    AppDatabase db,
+    Session session,
+    LlmProviderConfig config, {
+    String? excludeMessageId,
+  }) async {
     final built = await _buildSections(db, session);
-    final systemPrompt = _joinSections(built.sections);
+    final joined = _joinSections(built.sections);
+    var systemPrompt = joined == null ? null : await ScriptVariables(db, session.id).expandReads(joined);
 
     // Hard-cap the context: if the assembled request exceeds the model's
     // window (minus the output reserve), drop the oldest history messages
     // first — they're already folded into the rolling summary, so trimming
     // them is safe. Always keep the most recent two turns.
-    final limit = await _resolveContextLimit(db, session);
-    final outputReserve = session.maxTokens ?? 4096;
-    final rawBudget = limit - outputReserve;
-    final budget = rawBudget < 1 ? 1 : rawBudget;
-    final history = built.history;
-    var tokens = estimateTokens(systemPrompt ?? '');
-    for (final m in history) {
-      tokens += estimateTokens(m.content);
-    }
-    var start = 0;
-    while (tokens > budget && history.length - start > 2) {
-      tokens -= estimateTokens(history[start].content);
-      start++;
-    }
+    final history = excludeMessageId == null
+        ? built.history
+        : built.history.where((m) => m.id != excludeMessageId).toList();
 
     // Prompt-side regex cleanup (e.g. strip `<TTL>` status/WeChat panels from
     // old AI replies) before the history reaches the model. Depth is counted
     // from the newest message (0 = last) so `minDepth` gates older messages.
     final character = await db.getCharacter(session.characterId);
+    final userName = await db.getSetting('user_name') ?? '我';
     final scripts = _parseRegexScripts(character);
-    final messages = <ChatMessage>[];
-    for (var i = start; i < history.length; i++) {
+    final prepared = <({String id, ChatMessage message})>[];
+    final variables = ScriptVariables(db, session.id);
+    for (var i = 0; i < history.length; i++) {
       final m = history[i];
       final depth = history.length - 1 - i;
       if (m.type == 'image') {
         final dataUrl = await _imageDataUrl(m.content);
         if (dataUrl != null) {
-          messages.add(ChatMessage(
+          prepared.add((id: m.id, message: ChatMessage(
             role: 'user',
             content: '（用户发送了一张图片）',
             images: [dataUrl],
-          ));
+          )));
         }
         continue;
       }
+      // File contents are separate user text rows; never send a local path.
+      if (m.type == 'file') continue;
       final content = (m.role == 'user' || m.role == 'assistant')
-          ? applyPromptRegexScripts(scripts, m.content,
-              role: m.role, depth: depth)
+          ? applyPromptRegexScripts(
+              scripts,
+              m.content,
+              role: m.role,
+              depth: depth,
+              charName: character?.name,
+              userName: userName,
+            )
           : m.content;
-      messages.add(ChatMessage(role: m.role, content: content));
+      prepared.add((id: m.id, message: ChatMessage(
+        role: m.role, content: await variables.expandReads(content),
+      )));
     }
+
+    final limit = await _resolveContextLimit(db, session);
+    final outputReserve = session.maxTokens ?? 4096;
+    final budget = limit - outputReserve;
+    int cost(ChatMessage m) => estimateTokens(m.content) + 4;
+    var tokens = estimateTokens(systemPrompt ?? '') + 4;
+    for (final row in prepared) { tokens += cost(row.message); }
+    var start = 0;
+    while (tokens > budget && prepared.length - start > 2) {
+      tokens -= cost(prepared[start].message);
+      start++;
+    }
+    if (outputReserve <= 0 || tokens > budget) {
+      throw AppException('角色设定和最近消息超出可用上下文，请调整模型上下文窗口或最大回复 token。');
+    }
+    if (session.memoryEnabled && tokens < budget) {
+      final recall = await _vectorRecallSection(
+        db,
+        session,
+        config,
+        built.allMessages,
+        inContext: prepared.skip(start).map((row) => row.id).toSet(),
+        tokenBudget: budget - tokens,
+        regexScripts: scripts,
+        charName: character?.name,
+        userName: userName,
+      );
+      if (recall != null && estimateTokens('\n\n$recall') <= budget - tokens) {
+        systemPrompt = [?systemPrompt, recall].join('\n\n');
+      }
+    }
+    final messages = prepared.skip(start).map((row) => row.message).toList();
 
     return ChatRequest(
       messages: messages,
@@ -544,10 +720,15 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
   }
 
   /// Reads the session's data and builds the prompt sections + filtered history.
-  Future<({List<PromptSection> sections, List<Message> history})> _buildSections(
+  Future<({
+    List<PromptSection> sections,
+    List<Message> history,
+    List<Message> allMessages,
+  })> _buildSections(
     AppDatabase db,
-    Session session,
-  ) async {
+    Session session, {
+    String? pendingUserInput,
+  }) async {
     final character = await db.getCharacter(session.characterId);
     final worldId = session.worldId ?? '';
     final adaptation = await db.getAdaptation(session.characterId, worldId);
@@ -557,11 +738,13 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
         allMessages.any((m) => m.role == 'user' && m.type != 'command');
 
     // summaryIndex is session-scoped; state + summary are world-scoped memory.
-    final state = await db.getSessionState(session.id);
-    final memory = character == null
+    final state = session.memoryEnabled
+        ? await db.getSessionState(session.id)
+        : null;
+    final memory = !session.memoryEnabled || character == null
         ? null
         : await db.getCharacterMemory(character.id, worldId);
-    final relation = character == null
+    final relation = !session.memoryEnabled || character == null
         ? null
         : await db.getCharacterRelation(character.id, worldId);
 
@@ -571,11 +754,21 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
         .where((m) => m.orderIndex >= summaryIndex && m.visibleToAi)
         .toList();
 
-    final affinity = character == null
+    final affinity = !session.memoryEnabled || character == null
         ? null
         : await _loadAffinity(db, character, worldId);
 
+    final world = await _worldSections(
+      db,
+      session,
+      character,
+      history,
+      depth: allMessages.length,
+      pendingUserInput: pendingUserInput,
+    );
+
     final sections = <PromptSection>[
+      if (world.beforeChar != null) world.beforeChar!,
       if (character != null)
         ..._systemPromptSections(
           character,
@@ -591,14 +784,9 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
         skipRelation:
             character != null && MemoryService.hasSkillGrowth(character),
       ),
-      ...await _vectorRecallSections(db, session, character, worldId, allMessages),
-      ...await _worldSections(
-        db,
-        session,
-        character,
-        history,
-        depth: allMessages.length,
-      ),
+      if (world.world != null) world.world!,
+      if (world.afterChar != null) world.afterChar!,
+      if (character != null) ..._trailingInstructionSections(character),
     ];
 
     // Replace {{char}}/{{user}} placeholders across all injected text.
@@ -609,7 +797,7 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
         (label: s.label, text: applyPlaceholders(s.text, charName, userName)),
     ];
 
-    return (sections: templated, history: history);
+    return (sections: templated, history: history, allMessages: allMessages);
   }
 
   String? _joinSections(List<PromptSection> sections) {
@@ -619,25 +807,140 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
     return expandStVariables(sections.map((s) => s.text).join('\n\n'));
   }
 
-  /// Estimates the token usage of the next would-be request (approximation).
+  /// Estimates the token usage of the next would-be request using the same
+  /// variable expansion, prompt-side regex scripts, and history budget trimming
+  /// as [_buildRequest].
   Future<TokenUsage> estimateTokenUsage(
     AppDatabase db,
     Session session,
     String userInput,
   ) async {
-    final built = await _buildSections(db, session);
-    final sections = <({String label, int tokens})>[
-      for (final s in built.sections)
-        (label: s.label, tokens: estimateTokens(s.text)),
-    ];
-    final historyTokens =
-        built.history.fold(0, (sum, m) => sum + estimateTokens(m.content));
+    final built = await _buildSections(
+      db,
+      session,
+      pendingUserInput: userInput,
+    );
+    final variables = ScriptVariables(db, session.id);
+    final sections = <({String label, int tokens})>[];
+    for (final s in built.sections) {
+      final expanded = await variables.expandReads(expandStVariables(s.text));
+      sections.add((label: s.label, tokens: estimateTokens(expanded)));
+    }
+
+    final character = await db.getCharacter(session.characterId);
+    final userName = await db.getSetting('user_name') ?? '我';
+    final scripts = _parseRegexScripts(character);
+    final history = built.history;
+    final msgCosts = <int>[];
+    for (var i = 0; i < history.length; i++) {
+      final m = history[i];
+      if (m.type == 'file') continue;
+      final depth = history.length - 1 - i;
+      if (m.type == 'image') {
+        msgCosts.add(estimateTokens('（用户发送了一张图片）') + 4);
+        continue;
+      }
+      final content = (m.role == 'user' || m.role == 'assistant')
+          ? applyPromptRegexScripts(
+              scripts,
+              m.content,
+              role: m.role,
+              depth: depth,
+              charName: character?.name,
+              userName: userName,
+            )
+          : m.content;
+      final expanded = await variables.expandReads(content);
+      msgCosts.add(estimateTokens(expanded) + 4);
+    }
+    if (userInput.trim().isNotEmpty) {
+      final pending = applyPromptRegexScripts(
+        scripts,
+        userInput.trim(),
+        role: 'user',
+        depth: 0,
+        charName: character?.name,
+        userName: userName,
+      );
+      msgCosts.add(estimateTokens(await variables.expandReads(pending)) + 4);
+    }
+
+    final contextLimit = await _resolveContextLimit(db, session);
+    final outputReserve = session.maxTokens ?? 4096;
+    final budget = contextLimit - outputReserve;
+    final sectionTokens = sections.fold(0, (sum, s) => sum + s.tokens) + 4;
+    var historyTokens = msgCosts.fold(0, (sum, c) => sum + c);
+    var start = 0;
+    while (sectionTokens + historyTokens > budget &&
+        msgCosts.length - start > 2) {
+      historyTokens -= msgCosts[start];
+      start++;
+    }
+
+    final worldbookHits = await _diagnoseWorldbookHits(
+      db,
+      session,
+      character,
+      built.history,
+      depth: built.allMessages.length,
+      pendingUserInput: userInput,
+    );
+
     return TokenUsage(
       sections: sections,
       historyTokens: historyTokens,
-      contextLimit: await _resolveContextLimit(db, session),
-      outputReserve: session.maxTokens ?? 4096,
+      contextLimit: contextLimit,
+      outputReserve: outputReserve,
+      worldbookHits: worldbookHits,
     );
+  }
+
+  Future<List<WorldbookHit>> _diagnoseWorldbookHits(
+    AppDatabase db,
+    Session session,
+    Character? character,
+    List<Message> history, {
+    required int depth,
+    String? pendingUserInput,
+  }) async {
+    final worldbookIds = session.worldbookIdsJson != null
+        ? _parseWorldbookIds(session.worldbookIdsJson!)
+        : character == null
+            ? const <String>{}
+            : (await db.getCharacterWorldbookIds(character.id)).toSet();
+    final worldCtx = await WorldContextBuilder(db).build(
+      worldIds: [session.worldId ?? ''],
+      worldbookIds: worldbookIds,
+    );
+    final textMessages = <String>[
+      for (final m in history)
+        if (m.type == null || m.type == 'text') m.content,
+      if (pendingUserInput != null && pendingUserInput.trim().isNotEmpty)
+        pendingUserInput.trim(),
+    ];
+    final recent = textMessages.length <= MemoryService.worldbookScanMessages
+        ? textMessages
+        : textMessages.sublist(
+            textMessages.length - MemoryService.worldbookScanMessages);
+    final recentContext = recent.join('\n');
+    final hits = <WorldbookHit>[
+      if (character != null)
+        ...WorldbookMatcher.diagnose(
+          character.worldbookJson,
+          recentContext,
+          depth: depth,
+          recentMessages: textMessages,
+          bookName: '内置世界书',
+        ).hits,
+      ...worldCtx
+          .diagnoseEntries(
+            recentContext,
+            depth: depth,
+            recentMessages: textMessages,
+          )
+          .hits,
+    ];
+    return hits;
   }
 
   Future<int> _resolveContextLimit(AppDatabase db, Session session) async {
@@ -681,10 +984,12 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
   }
 
   /// Reads an image file as a base64 data URL for multimodal input; null when
-  /// the file can't be read.
+  /// the file can't be read or exceeds 20 MB.
   Future<String?> _imageDataUrl(String path) async {
     try {
-      final bytes = await File(path).readAsBytes();
+      final file = File(path);
+      if (await file.length() > 20 * 1024 * 1024) return null;
+      final bytes = await file.readAsBytes();
       return 'data:${_mimeOf(path)};base64,${base64Encode(bytes)}';
     } catch (_) {
       return null;
@@ -714,7 +1019,8 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
         lower.contains('.') ? lower.substring(lower.lastIndexOf('.')) : '';
     if (!_textExtensions.contains(ext)) return null;
     try {
-      final bytes = await File(path).readAsBytes();
+      final chunks = await File(path).openRead(0, 65536).toList();
+      final bytes = chunks.expand((c) => c).toList(growable: false);
       if (bytes.contains(0)) return null; // binary
       final text = utf8.decode(bytes, allowMalformed: true).trim();
       if (text.isEmpty) return null;
@@ -752,12 +1058,17 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
     return sections;
   }
 
-  Future<List<PromptSection>> _worldSections(
+  Future<({
+    PromptSection? world,
+    PromptSection? beforeChar,
+    PromptSection? afterChar,
+  })> _worldSections(
     AppDatabase db,
     Session session,
     Character? character,
     List<Message> history, {
     required int depth,
+    String? pendingUserInput,
   }) async {
     final worldbookIds = session.worldbookIdsJson != null
         ? _parseWorldbookIds(session.worldbookIdsJson!)
@@ -768,50 +1079,75 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
       worldIds: [session.worldId ?? ''],
       worldbookIds: worldbookIds,
     );
-    final recent = history.length <= MemoryService.worldbookScanMessages
-        ? history
-        : history.sublist(history.length - MemoryService.worldbookScanMessages);
-    final recentContext = recent.map((m) => m.content).join('\n');
+    // Only scan text messages (never local file paths from image/file rows).
+    final textMessages = <String>[
+      for (final m in history)
+        if (m.type == null || m.type == 'text') m.content,
+      if (pendingUserInput != null && pendingUserInput.trim().isNotEmpty)
+        pendingUserInput.trim(),
+    ];
+    final recent = textMessages.length <= MemoryService.worldbookScanMessages
+        ? textMessages
+        : textMessages.sublist(
+            textMessages.length - MemoryService.worldbookScanMessages);
+    final recentContext = recent.join('\n');
     final worldSection = worldCtx.buildWorldSection();
-    // The character's own built-in worldbook + bound library/world worldbooks.
-    // A set literal dedupes across the character's built-in book and the bound
-    // library/world books (same entry can trigger from both).
-    final entries = <String>{
-      if (character != null)
-        ...WorldbookMatcher.triggered(character.worldbookJson, recentContext,
-            depth: depth),
-      ...worldCtx.matchedEntries(recentContext, depth: depth),
+    // The character's own built-in worldbook + bound library/world worldbooks,
+    // split by `position` (`before_char` vs default `after_char`) and deduped.
+    final charPos = character == null
+        ? (beforeChar: const <String>[], afterChar: const <String>[])
+        : WorldbookMatcher.triggeredPositioned(
+            character.worldbookJson,
+            recentContext,
+            depth: depth,
+            recentMessages: textMessages,
+          );
+    final libPos = worldCtx.matchedPositionedEntries(
+      recentContext,
+      depth: depth,
+      recentMessages: textMessages,
+    );
+    final beforeEntries = <String>{
+      ...charPos.beforeChar,
+      ...libPos.beforeChar,
     }.toList();
-    final worldbookSection =
-        entries.isEmpty ? '' : '【世界书】\n${entries.join('\n\n')}';
+    final afterEntries = <String>{
+      ...charPos.afterChar,
+      ...libPos.afterChar,
+    }.where((e) => !beforeEntries.contains(e)).toList();
 
-    final sections = <PromptSection>[];
-    if (worldSection.isNotEmpty) sections.add((label: '世界', text: worldSection));
-    if (worldbookSection.isNotEmpty) {
-      sections.add((label: '世界书', text: worldbookSection));
-    }
-    return sections;
+    return (
+      world: worldSection.isEmpty
+          ? null
+          : (label: '世界', text: worldSection),
+      beforeChar: beforeEntries.isEmpty
+          ? null
+          : (label: '世界书（前置）', text: '【世界书】\n${beforeEntries.join('\n\n')}'),
+      afterChar: afterEntries.isEmpty
+          ? null
+          : (label: '世界书', text: '【世界书】\n${afterEntries.join('\n\n')}'),
+    );
   }
 
   /// Semantic recall: injects the top-K most similar past messages (trimmed
   /// from context) as a `【相关记忆】` section. No-op when the feature is
   /// disabled or no embedding provider is configured.
-  Future<List<PromptSection>> _vectorRecallSections(
+  Future<String?> _vectorRecallSection(
     AppDatabase db,
     Session session,
-    Character? character,
-    String worldId,
-    List<Message> allMessages,
-  ) async {
-    if (character == null) return const [];
-    if (await db.getSetting('vector_recall_enabled') != 'true') return const [];
+    LlmProviderConfig config,
+    List<Message> allMessages, {
+    required Set<String> inContext,
+    required int tokenBudget,
+    List<Map<String, dynamic>> regexScripts = const [],
+    String? charName,
+    String? userName,
+  }) async {
+    if (await db.getSetting('vector_recall_enabled') != 'true') return null;
     final topK =
         int.tryParse(await db.getSetting('vector_recall_top_k') ?? '') ?? 3;
-    final visible = allMessages
-        .where((m) =>
-            m.visibleToAi && (m.role == 'user' || m.role == 'assistant'))
-        .toList();
-    if (visible.isEmpty) return const [];
+    final visible = allMessages.where(_canEmbed).toList();
+    if (visible.isEmpty) return null;
 
     // Query with the most recent few messages, and exclude anything still in
     // context (already sent) so recall only brings back trimmed-away content.
@@ -821,70 +1157,121 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
             : visible.length - MemoryService.worldbookScanMessages)
         .map((m) => m.content)
         .join('\n');
-    if (query.trim().isEmpty) return const [];
-    final inContext = visible.map((m) => m.id).toSet();
-
-    final store = VectorStore(db, ref.read(secureKeyStoreProvider));
-    final hits = await store.search(
-      query,
-      characterId: character.id,
-      worldId: worldId,
-      kind: 'message',
-      topK: topK + 3,
-    );
-    final texts = hits
-        .where((r) => !inContext.contains(r.id))
-        .take(topK)
-        .map((r) => r.content)
-        .toList();
-    if (texts.isEmpty) return const [];
-    return [
-      (label: '相关记忆', text: '【相关记忆】\n${texts.map((t) => '- $t').join('\n')}'),
-    ];
+    if (query.trim().isEmpty) return null;
+    final roleById = {for (final m in visible) m.id: m.role};
+    try {
+      final hits = await VectorStore(db, config).search(
+        query,
+        session: session,
+        candidates: {
+          for (final m in visible)
+            if (!inContext.contains(m.id)) m.id: m.content,
+        },
+        topK: topK,
+        minScore: 0.35,
+      );
+      const header = '【相关记忆】';
+      final lines = [header];
+      var remaining = tokenBudget - estimateTokens('$header\n\n');
+      for (final hit in hits) {
+        final cleaned = regexScripts.isEmpty
+            ? hit.content.trim()
+            : applyPromptRegexScripts(
+                regexScripts,
+                hit.content,
+                role: roleById[hit.id] ?? 'assistant',
+                depth: 999,
+                charName: charName,
+                userName: userName,
+              ).trim();
+        if (cleaned.isEmpty) continue;
+        final line = '- $cleaned';
+        final cost = estimateTokens('$line\n');
+        if (cost > remaining) continue;
+        lines.add(line);
+        remaining -= cost;
+      }
+      return lines.length > 1 ? lines.join('\n') : null;
+    } catch (_) {
+      return null;
+    }
   }
+
+  bool _canEmbed(Message message) => message.visibleToAi &&
+      (message.role == 'user' || message.role == 'assistant') &&
+      (message.type == null || message.type == 'text') &&
+      message.content.trim().isNotEmpty;
 
   /// Embeds each visible message into the vector store after a turn. Incremental
   /// (dedup by message id) and best-effort.
-  Future<void> _updateVectors(AppDatabase db, Session session) async {
+  Future<void> _updateVectors(
+    AppDatabase db,
+    Session session,
+    LlmProviderConfig config,
+    int revision,
+    bool Function() isLatest,
+  ) async {
     try {
+      if (!session.memoryEnabled) return;
       if (await db.getSetting('vector_recall_enabled') != 'true') return;
-      final worldId = session.worldId ?? '';
-      final store = VectorStore(db, ref.read(secureKeyStoreProvider));
-      final messages = (await db.getMessages(session.id))
-          .where((m) =>
-              m.visibleToAi && (m.role == 'user' || m.role == 'assistant'))
-          .toList();
-      for (final m in messages) {
-        await store.upsert(
-          id: m.id,
-          characterId: session.characterId,
-          worldId: worldId,
-          kind: 'message',
-          text: m.content,
-        );
+      if (config.embeddingModel?.isNotEmpty != true) return;
+      final store = VectorStore(db, config);
+      final existingRows = await db.getMemoryVectors(
+        session.characterId,
+        session.worldId ?? '',
+        store.kind,
+      );
+      final existingContentById = <String, String>{
+        for (final row in existingRows) row.id: row.content,
+      };
+      final messages = await db.getMessages(session.id);
+      for (final m in messages.where(_canEmbed)) {
+        if (revision != db.dataRevision || !isLatest()) return;
+        if (existingContentById[m.id] == m.content) continue;
+        await store.upsert(message: m, session: session, revision: revision);
       }
     } catch (_) {
       // Vector recall is best-effort — never surface errors to the user.
     }
   }
 
-  Future<void> _runMemoryUpdate(AppDatabase db, String sessionId) async {
+  /// Invalidates any in-flight background memory job for [sessionId] so a
+  /// manual user edit in MemoryEditorSheet cannot be overwritten by a stale
+  /// extraction finishing moments later.
+  void invalidateMemoryJob(String sessionId) {
+    _memoryJobs.remove(sessionId);
+  }
+
+  Future<void> _runMemoryUpdate(AppDatabase db, String sessionId, int revision) async {
+    final job = Object();
+    _memoryJobs[sessionId] = job;
+    bool isLatest() =>
+        revision == db.dataRevision && identical(_memoryJobs[sessionId], job);
     try {
       final session = await db.getSession(sessionId);
-      if (session == null) return;
+      if (session == null || !session.memoryEnabled || !isLatest()) return;
+      final character = await db.getCharacter(session.characterId);
+      if (character == null ||
+          character.builtInKey != null ||
+          character.sourceType == 'assistant') {
+        return;
+      }
       final config = await resolveProvider(
         db,
         ref.read(secureKeyStoreProvider),
         providerId: session.providerId,
       );
-      if (config == null) return;
+      if (config == null || !isLatest()) return;
       await MemoryService(db).updateAfterTurn(
         sessionId,
         MemoryService.buildProvider(config),
+        isLatest: isLatest,
       );
-      await _updateVectors(db, session);
+      if (isLatest()) await _updateVectors(db, session, config, revision, isLatest);
     } catch (_) {
       // Memory update is best-effort — never surface errors to the user.
+    } finally {
+      if (identical(_memoryJobs[sessionId], job)) _memoryJobs.remove(sessionId);
     }
   }
 
@@ -906,8 +1293,8 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
     final personality = core['personality']?.toString() ?? '';
     final scenario = core['scenario']?.toString() ?? '';
     final systemPrompt = core['system_prompt']?.toString() ?? '';
+    final mesExample = core['mes_example']?.toString() ?? '';
     final firstMes = core['first_mes']?.toString() ?? '';
-    final postHistory = core['post_history_instructions']?.toString() ?? '';
 
     if (description.isNotEmpty) {
       sections.add((label: '角色设定', text: '【角色设定】\n$description'));
@@ -935,6 +1322,9 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
     if (systemPrompt.isNotEmpty) {
       sections.add((label: '系统提示', text: systemPrompt));
     }
+    if (mesExample.isNotEmpty) {
+      sections.add((label: '对话示例', text: '【对话示例】\n$mesExample'));
+    }
     if (affinity != null && affinity.isNotEmpty) {
       sections.add(
           (label: '好感度状态', text: '【好感度状态】\n${jsonEncode(affinity)}'));
@@ -951,14 +1341,31 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
       sections.add((label: '世界适配', text: '【世界适配】\n$persona'));
     }
 
-    // How to read user messages: the character's own instruction when present,
-    // otherwise the app's concise default.
-    if (postHistory.isNotEmpty) {
-      sections.add((label: '后置指令', text: '【后置指令】\n$postHistory'));
-    } else {
+    return sections;
+  }
+
+  /// Highest-priority trailing instructions placed at the end of the system
+  /// prompt (after presets, memory, and worldbooks). Regular RP characters keep
+  /// the default OOC/message-handling guide even when `post_history_instructions`
+  /// is set; built-in assistants only emit their own non-RP instruction.
+  List<PromptSection> _trailingInstructionSections(Character character) {
+    Map<String, dynamic> core;
+    try {
+      core = jsonDecode(character.corePersonaJson) as Map<String, dynamic>;
+    } catch (_) {
+      core = const {};
+    }
+    final postHistory =
+        (core['post_history_instructions'] ?? '').toString().trim();
+    final isAssistant =
+        character.builtInKey != null || character.sourceType == 'assistant';
+    final sections = <PromptSection>[];
+    if (!isAssistant) {
       sections.add((label: '用户消息处理', text: _defaultMessageHandling));
     }
-
+    if (postHistory.isNotEmpty) {
+      sections.add((label: '后置指令', text: '【后置指令】\n$postHistory'));
+    }
     return sections;
   }
 
@@ -1017,8 +1424,10 @@ class ChatController extends Notifier<ChatUiState> with WidgetsBindingObserver {
 /// Mutable per-session streaming state held by [ChatController]. Kept out of
 /// [ChatUiState] (which is immutable) so the map is cheap to copy per delta.
 class _SessionStream {
+  _SessionStream(this.revision);
+
+  final int revision;
   LlmProvider? provider;
   final StringBuffer buffer = StringBuffer();
   bool cancelling = false;
-  bool isGenerating = false;
 }

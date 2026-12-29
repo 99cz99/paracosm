@@ -44,4 +44,14 @@ void main() {
     expect(MemoryService.triggeredWorldbook('not json', [_msg('x')]), isEmpty);
     expect(MemoryService.triggeredWorldbook(null, [_msg('x')]), isEmpty);
   });
+
+  test('looksLikeRefusal catches refusals without false-flagging RP dialogue', () {
+    expect(MemoryService.looksLikeRefusal('抱歉，我无法处理这段内容'), isTrue);
+    expect(MemoryService.looksLikeRefusal('我不能协助生成此类内容'), isTrue);
+    expect(MemoryService.looksLikeRefusal('作为AI，我无法提供帮助'), isTrue);
+    expect(
+      MemoryService.looksLikeRefusal('主角坚定地说“我不能离开这里”，随后与角色一起出发。'),
+      isFalse,
+    );
+  });
 }

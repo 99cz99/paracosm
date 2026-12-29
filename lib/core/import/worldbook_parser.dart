@@ -21,11 +21,15 @@ class WorldbookParser {
     }
 
     return <String, dynamic>{
+      ...book,
       'name': book['name']?.toString() ?? '',
       'description': book['description']?.toString() ?? '',
-      'scan_depth': book['scan_depth'],
-      'token_budget': book['token_budget'],
-      'recursive_scanning': book['recursive_scanning'] ?? false,
+      'scan_depth': book['scan_depth'] ?? book['scanDepth'],
+      'token_budget': book['token_budget'] ?? book['tokenBudget'],
+      'recursive_scanning':
+          book['recursive_scanning'] ?? book['recursiveScanning'] ?? false,
+      'max_recursion_steps':
+          book['max_recursion_steps'] ?? book['maxRecursionSteps'],
       'entries': entries,
     };
   }
@@ -39,30 +43,42 @@ class WorldbookParser {
         ? Map<String, dynamic>.from(e['extensions'] as Map)
         : const <String, dynamic>{};
     return <String, dynamic>{
-      'keys': e['keys'] is List
-          ? List<dynamic>.from(e['keys'] as List)
+      ...e,
+      'keys': (e['keys'] ?? e['key']) is List
+          ? List<dynamic>.from((e['keys'] ?? e['key']) as List)
           : <dynamic>[],
-      'secondary_keys': e['secondary_keys'] is List
-          ? List<dynamic>.from(e['secondary_keys'] as List)
+      'secondary_keys': (e['secondary_keys'] ?? e['keysecondary']) is List
+          ? List<dynamic>.from((e['secondary_keys'] ?? e['keysecondary']) as List)
           : <dynamic>[],
       'content': e['content']?.toString() ?? '',
-      'enabled': e['enabled'] ?? true,
+      'enabled': e['enabled'] ?? (e['disable'] != true),
       'constant': e['constant'] ?? false,
-      'insertion_order': e['insertion_order'],
+      'insertion_order': e['insertion_order'] ?? e['order'],
       'position': e['position']?.toString(),
-      'use_regex': e['use_regex'] ?? false,
-      'case_sensitive': e['case_sensitive'] ?? ext['case_sensitive'] ?? false,
+      'use_regex': e['use_regex'] ?? e['useRegex'] ?? ext['use_regex'] ?? ext['useRegex'] ?? false,
+      'case_sensitive': e['case_sensitive'] ?? e['caseSensitive'] ?? ext['case_sensitive'] ?? ext['caseSensitive'] ?? false,
       'selective': e['selective'] ?? false,
+      'selective_logic': e['selective_logic'] ??
+          e['selectiveLogic'] ??
+          ext['selective_logic'] ??
+          ext['selectiveLogic'] ??
+          0,
       'priority': e['priority'] ?? ext['priority'],
       'comment': e['comment']?.toString() ?? '',
       // Preserved metadata so non-standard / complex cards don't lose detail.
       'group': (e['group'] ?? ext['group'])?.toString(),
       'probability': e['probability'] ?? ext['probability'],
+      'useProbability': e['useProbability'] ??
+          e['use_probability'] ??
+          ext['useProbability'] ??
+          ext['use_probability'],
       'exclude_recursion':
-          e['exclude_recursion'] ?? ext['exclude_recursion'] ?? false,
+          e['exclude_recursion'] ?? e['excludeRecursion'] ?? ext['exclude_recursion'] ?? ext['excludeRecursion'] ?? false,
+      'prevent_recursion':
+          e['prevent_recursion'] ?? e['preventRecursion'] ?? ext['prevent_recursion'] ?? ext['preventRecursion'] ?? false,
       'match_whole_words':
-          e['match_whole_words'] ?? ext['match_whole_words'] ?? false,
-      // Minimum chat depth (message count) before this entry activates.
+          e['match_whole_words'] ?? e['matchWholeWords'] ?? ext['match_whole_words'] ?? ext['matchWholeWords'] ?? false,
+      'delay': e['delay'] ?? ext['delay'],
       'depth': e['depth'] ?? ext['depth'],
     };
   }
