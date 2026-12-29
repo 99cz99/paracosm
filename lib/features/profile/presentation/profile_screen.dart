@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -304,32 +305,126 @@ class ProfileScreen extends ConsumerWidget {
   }
 
   Future<void> _checkUpdate(BuildContext context) async {
+    final cancelToken = CancelToken();
+    var dialogOpen = true;
+    BuildContext? loadingDialogContext;
+
     showDialog<void>(
       context: context,
       barrierDismissible: false,
       useRootNavigator: false,
-      builder: (_) => const Center(child: CircularProgressIndicator()),
-    );
+      builder: (dialogContext) {
+        loadingDialogContext = dialogContext;
+        return AlertDialog(
+          content: const Row(
+            children: [
+              SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(strokeWidth: 2.5),
+              ),
+              SizedBox(width: 16),
+              Expanded(child: Text('正在检查 GitHub 最新版本…')),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                cancelToken.cancel();
+                Navigator.of(dialogContext).pop();
+              },
+              child: const Text('取消'),
+            ),
+          ],
+        );
+      },
+    ).whenComplete(() {
+      dialogOpen = false;
+      if (!cancelToken.isCancelled) cancelToken.cancel();
+    });
 
-    final result = await checkForUpdate();
+    final result = await checkForUpdate(cancelToken: cancelToken);
 
-    if (!context.mounted) return;
-    Navigator.of(context).pop(); // 关闭 loading
+    if (dialogOpen &&
+        loadingDialogContext != null &&
+        loadingDialogContext!.mounted) {
+      Navigator.of(loadingDialogContext!).pop();
+    }
+    if (!context.mounted || result.cancelled) return;
+
+    if (result.error != null) {
+      await showErrorDialog(context, '检查更新失败：${result.error}');
+      return;
+    }
 
     if (!result.hasUpdate) {
-      await showSuccessDialog(context, '已是最新版本');
+      final ver = result.currentVersion;
+      await showSuccessDialog(
+        context,
+        ver == null || ver.isEmpty ? '已是最新版本' : '已是最新版本（v$ver）',
+      );
       return;
     }
 
     final url = result.htmlUrl;
-    final go = await showConfirmDialog(
-      context,
-      title: '发现新版本',
-      message: '新版本 v${result.latestVersion} 已发布。\n前往 GitHub 下载页手动更新？',
-      confirmLabel: '前往下载',
+    final notes = result.releaseNotes;
+    final cur = result.currentVersion;
+    final go = await showDialog<bool>(
+      context: context,
+      useRootNavigator: false,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('发现新版本 v${result.latestVersion}'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 400, maxHeight: 340),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (cur != null && cur.isNotEmpty)
+                  Text(
+                    '当前版本：v$cur → 最新版本：v${result.latestVersion}',
+                    style: Theme.of(dialogContext).textTheme.bodySmall,
+                  ),
+                if (notes != null && notes.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    notes,
+                    style: const TextStyle(fontSize: 13, height: 1.45),
+                  ),
+                ] else ...[
+                  const SizedBox(height: 8),
+                  const Text('前往 GitHub Release 下载页手动下载安装包？'),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('稍后'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('前往下载'),
+          ),
+        ],
+      ),
     );
-    if (go && url != null && url.isNotEmpty) {
-      await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+    if (go == true && url != null && url.isNotEmpty) {
+      var launched = false;
+      try {
+        launched = await launchUrl(
+          Uri.parse(url),
+          mode: LaunchMode.externalApplication,
+        );
+      } catch (_) {
+        launched = false;
+      }
+      if (!launched && context.mounted) {
+        await showErrorDialog(context, '无法打开浏览器，请手动访问：\n$url');
+      }
     }
   }
 }
