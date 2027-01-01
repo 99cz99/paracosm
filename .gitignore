@@ -54,5 +54,19 @@ backups/
 /android/build/
 /android/app/build/
 
-# Claude Code 本地工具（skills 等，个人配置不进仓库）
+# Claude Code / AI Agent 本地工具与内部开发文档（仅保留本机，不进公开仓库）
 .claude/
+.agents/
+/AGENTS.md
+/CLAUDE.md
+/docs/research/
+
+# 安装包、签名证书与本地验证探针产物（防误提交大文件或私密产物）
+*.apk
+*.aab
+*.jks
+*.keystore
+/tool/device-chat-acceptance/
+/tool/dynamic-panel/
+/tool/phase1-gate-probes/
+/tool/st-jsonl-roundtrip/
